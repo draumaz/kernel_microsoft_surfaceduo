@@ -15,7 +15,7 @@
 
 struct XBL_HLOS_HOB __iomem *XblHlosHob = NULL;
 
-bool get_manuf_mode()
+bool get_manuf_mode(void)
 {
     int rc = 0;
     uint8_t IsManufMode = CUST_MODE;
@@ -33,7 +33,7 @@ get_manuf_mode_exit:
 }
 EXPORT_SYMBOL(get_manuf_mode);
 
-uint16_t get_ocp_error_info()
+uint16_t get_ocp_error_info(void)
 {
     int rc = 0;
     uint16_t ocp_error_location = 0;
@@ -50,7 +50,7 @@ get_ocp_error_info_exit:
 }
 EXPORT_SYMBOL(get_ocp_error_info);
 
-int get_act_mode()
+int get_act_mode(void)
 {
     int rc = 0;
     int act_mode = 0;
@@ -68,7 +68,7 @@ act_mode_exit:
 }
 EXPORT_SYMBOL(get_act_mode);
 
-int get_pmic_reset_reason()
+int get_pmic_reset_reason(void)
 {
     int rc = 0;
     int pmic_reset_reason = 0;
@@ -104,7 +104,7 @@ touch_fw_version:
 }
 EXPORT_SYMBOL(get_touch_fw_version);
 
-int xbl_hlos_hob_init()
+int xbl_hlos_hob_init(void)
 {
     int rc = 0;
     struct device_node *np;
@@ -134,7 +134,7 @@ xbl_hlos_hob_init_exit:
 }
 EXPORT_SYMBOL(xbl_hlos_hob_init);
 
-int xbl_hlos_hob_deinit()
+int xbl_hlos_hob_deinit(void)
 {
     if(XblHlosHob)
         iounmap(XblHlosHob);

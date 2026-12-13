@@ -297,7 +297,7 @@ AES_ENTRY(aes_ctr_encrypt)
 	eor		v1.16b, v1.16b, v3.16b
 	st1		{v0.16b-v1.16b}, [x0], #32
 #else
-	ldr		q8, =0x30000000200000001	/* addends 1,2,3[,0] */
+	ldr		q8, .Lctr_addends		/* addends 1,2,3[,0] */
 	dup		v7.4s, w8
 	mov		v0.16b, v4.16b
 	add		v7.4s, v7.4s, v8.4s
@@ -347,6 +347,10 @@ AES_ENTRY(aes_ctr_encrypt)
 	st1		{v4.16b}, [x5]		/* return next CTR value */
 	FRAME_POP
 	ret
+
+	.align		4
+.Lctr_addends:
+	.word		1, 2, 3, 0
 
 .Lctrtailblock:
 	st1		{v0.16b}, [x0]
