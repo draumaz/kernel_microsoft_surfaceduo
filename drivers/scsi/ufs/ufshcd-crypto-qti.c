@@ -84,7 +84,12 @@ int ufshcd_crypto_qti_prep_lrbp_crypto(struct ufs_hba *hba,
 
 	lrbp->crypto_enable = true;
 	lrbp->crypto_key_slot = bc->bc_keyslot;
-	lrbp->data_unit_num = bc->bc_dun[0];
+	if (bc->is_ext4) {
+		lrbp->data_unit_num = (u64)req->bio->bi_iter.bi_sector;
+		lrbp->data_unit_num >>= 3;
+	} else {
+		lrbp->data_unit_num = bc->bc_dun[0];
+	}
 
 	return 0;
 }
@@ -305,13 +310,16 @@ static int ufshcd_hba_init_crypto_qti_spec(struct ufs_hba *hba,
 		--num_slots;
 #endif
 	hba->ksm = keyslot_manager_create(hba->dev, num_slots,
-				ksm_ops, BLK_CRYPTO_FEATURE_WRAPPED_KEYS,
+				ksm_ops,
+				BLK_CRYPTO_FEATURE_STANDARD_KEYS |
+				BLK_CRYPTO_FEATURE_WRAPPED_KEYS,
 				crypto_modes_supported, hba);
 
 	if (!hba->ksm) {
 		err = -ENOMEM;
 		goto out;
 	}
+	keyslot_manager_set_max_dun_bytes(hba->ksm, sizeof(u64));
 	pr_debug("%s: keyslot manager created\n", __func__);
 
 	return 0;

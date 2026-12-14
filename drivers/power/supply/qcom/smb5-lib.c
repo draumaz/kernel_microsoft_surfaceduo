@@ -2495,6 +2495,11 @@ int smblib_get_prop_batt_capacity(struct smb_charger *chg,
 	}
 
 	rc = smblib_get_prop_from_bms(chg, SMB5_QG_CAPACITY, &val->intval);
+	if (rc == -ENODEV) {
+		/* Surface Duo uses dual bq27742 fuel gauges; fallback until wired */
+		val->intval = 50;
+		return 0;
+	}
 	if (rc < 0)
 		smblib_err(chg, "Couldn't get capacity prop rc=%d\n", rc);
 

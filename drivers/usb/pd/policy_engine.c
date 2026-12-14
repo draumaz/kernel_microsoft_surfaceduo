@@ -583,8 +583,30 @@ int usbpd_get_psy_iio_property(struct usbpd *pd,
 	int ret, value;
 
 	if (!pd->iio_channels[prop]) {
-		val->intval = (prop == POWER_SUPPLY_PROP_CONNECTOR_TYPE) ?
-			QTI_POWER_SUPPLY_CONNECTOR_TYPEC : 0;
+		union power_supply_propval pval = { 0 };
+
+		switch (prop) {
+		case POWER_SUPPLY_PROP_CONNECTOR_TYPE:
+			val->intval = QTI_POWER_SUPPLY_CONNECTOR_TYPEC;
+			break;
+		case POWER_SUPPLY_PROP_TYPEC_MODE:
+			if (pd->usb_psy && !power_supply_get_property(pd->usb_psy,
+					POWER_SUPPLY_PROP_PRESENT, &pval) && pval.intval)
+				val->intval = QTI_POWER_SUPPLY_TYPEC_SOURCE_DEFAULT;
+			else
+				val->intval = QTI_POWER_SUPPLY_TYPEC_NONE;
+			break;
+		case POWER_SUPPLY_PROP_REAL_TYPE:
+			if (pd->usb_psy && !power_supply_get_property(pd->usb_psy,
+					POWER_SUPPLY_PROP_PRESENT, &pval) && pval.intval)
+				val->intval = POWER_SUPPLY_TYPE_USB;
+			else
+				val->intval = POWER_SUPPLY_TYPE_UNKNOWN;
+			break;
+		default:
+			val->intval = 0;
+			break;
+		}
 		return 0;
 	}
 

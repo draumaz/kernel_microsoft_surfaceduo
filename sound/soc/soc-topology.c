@@ -2780,9 +2780,13 @@ EXPORT_SYMBOL_GPL(snd_soc_tplg_widget_remove_all);
 /* remove dynamic controls from the component driver */
 int snd_soc_tplg_component_remove(struct snd_soc_component *comp, u32 index)
 {
-	struct snd_card *card = comp->card->snd_card;
+	struct snd_card *card;
 	struct snd_soc_dobj *dobj, *next_dobj;
 	int pass = SOC_TPLG_PASS_END;
+
+	if (!comp->card || !comp->card->snd_card)
+		return 0;
+	card = comp->card->snd_card;
 
 	/* process the header types from end to start */
 	while (pass >= SOC_TPLG_PASS_START) {

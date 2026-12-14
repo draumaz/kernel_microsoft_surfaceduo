@@ -6313,34 +6313,58 @@ int dsi_display_dev_probe(struct platform_device *pdev)
 	} else {
 		panel_node = of_parse_phandle(node,
 				"qcom,dsi-default-panel", 0);
-		if (!panel_node) {
-			/* Stock 4.14 dtbo uses qcom,dsi-display-list instead
-			 * of a direct qcom,dsi-default-panel phandle.
-			 */
-			const char *disp_list = "qcom,dsi-display-list";
-			const char *disp_active = "qcom,dsi-display-active";
-			int count = of_count_phandle_with_args(node,
-					disp_list, NULL);
-			int i;
+	}
 
-			for (i = 0; i < count; i++) {
-				struct device_node *dn = of_parse_phandle(node,
-						disp_list, i);
+	if (!panel_node) {
+		/* Stock 4.14 dtbo uses qcom,dsi-display-list where each entry's
+		 * label matches UEFI boot_disp->name (e.g. *_display_dv for
+		 * DV_B SW43416 panels vs *_display_ev1_5 for SW43408A).
+		 */
+		const char *disp_list = "qcom,dsi-display-list";
+		const char *disp_active = "qcom,dsi-display-active";
+		struct device_node *fallback_dn = NULL;
+		struct device_node *fallback_panel = NULL;
+		int count = of_count_phandle_with_args(node, disp_list, NULL);
+		int i;
 
-				if (!dn)
-					continue;
-				if (of_property_read_bool(dn, disp_active)) {
-					panel_node = of_parse_phandle(dn,
-						"qcom,dsi-panel", 0);
-					if (panel_node) {
-						disp_node = dn;
-						break;
-					}
-					of_node_put(dn);
-				} else {
-					of_node_put(dn);
-				}
+		for (i = 0; i < count; i++) {
+			struct device_node *dn = of_parse_phandle(node,
+					disp_list, i);
+			struct device_node *pn;
+			const char *label = NULL;
+
+			if (!dn)
+				continue;
+			if (!of_property_read_bool(dn, disp_active)) {
+				of_node_put(dn);
+				continue;
 			}
+			pn = of_parse_phandle(dn, "qcom,dsi-panel", 0);
+			if (!pn) {
+				of_node_put(dn);
+				continue;
+			}
+			of_property_read_string(dn, "label", &label);
+			if (boot_disp->boot_disp_en && label &&
+			    !strcmp(label, boot_disp->name)) {
+				panel_node = pn;
+				disp_node = dn;
+				break;
+			}
+			if (!fallback_panel) {
+				fallback_panel = pn;
+				fallback_dn = dn;
+			} else {
+				of_node_put(pn);
+				of_node_put(dn);
+			}
+		}
+		if (!panel_node && fallback_panel) {
+			panel_node = fallback_panel;
+			disp_node = fallback_dn;
+		} else if (fallback_panel) {
+			of_node_put(fallback_panel);
+			of_node_put(fallback_dn);
 		}
 		if (!panel_node)
 			DSI_WARN("default panel not found\n");
