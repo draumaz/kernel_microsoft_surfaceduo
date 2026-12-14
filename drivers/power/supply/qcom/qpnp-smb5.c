@@ -3787,6 +3787,10 @@ static const struct of_device_id match_table[] = {
 		.data = (void *)PM8150B,
 	},
 	{
+		.compatible = "qcom,qpnp-smb5",
+		.data = (void *)PM8150B,
+	},
+	{
 		.compatible = "qcom,pm7250b-smb5",
 		.data = (void *)PM7250B,
 	},

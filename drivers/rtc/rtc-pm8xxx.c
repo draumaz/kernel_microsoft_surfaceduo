@@ -2,6 +2,7 @@
 /* Copyright (c) 2010-2011, 2019-2021, The Linux Foundation. All rights reserved. */
 
 #include <linux/of.h>
+#include <linux/of_irq.h>
 #include <linux/module.h>
 #include <linux/init.h>
 #include <linux/rtc.h>
@@ -476,6 +477,7 @@ static const struct of_device_id pm8xxx_id_table[] = {
 	{ .compatible = "qcom,pm8018-rtc", .data = &pm8921_regs },
 	{ .compatible = "qcom,pm8058-rtc", .data = &pm8058_regs },
 	{ .compatible = "qcom,pm8941-rtc", .data = &pm8941_regs },
+	{ .compatible = "qcom,qpnp-rtc", .data = &pm8941_regs },
 	{ .compatible = "qcom,pmk8350-rtc", .data = &pmk8350_regs },
 	{ .compatible = "qcom,pm5100-rtc", .data = &pm5100_regs },
 	{ },
@@ -506,6 +508,19 @@ static int pm8xxx_rtc_probe(struct platform_device *pdev)
 	}
 
 	rtc_dd->rtc_alarm_irq = platform_get_irq(pdev, 0);
+	if (rtc_dd->rtc_alarm_irq < 0) {
+		struct device_node *child;
+
+		for_each_available_child_of_node(pdev->dev.of_node, child) {
+			int irq = of_irq_get(child, 0);
+
+			if (irq > 0) {
+				rtc_dd->rtc_alarm_irq = irq;
+				of_node_put(child);
+				break;
+			}
+		}
+	}
 	if (rtc_dd->rtc_alarm_irq < 0)
 		return -ENXIO;
 

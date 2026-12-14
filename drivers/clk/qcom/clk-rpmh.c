@@ -639,11 +639,11 @@ static int clk_rpmh_probe(struct platform_device *pdev)
 		rpmh_clk = to_clk_rpmh(hw_clks[i]);
 		res_addr = cmd_db_read_addr(rpmh_clk->res_name);
 		if (!res_addr) {
-			if (rpmh_clk->optional)
-				continue;
-			dev_err(&pdev->dev, "missing RPMh resource address for %s\n",
-				rpmh_clk->res_name);
-			return -ENODEV;
+			if (!rpmh_clk->optional)
+				dev_warn(&pdev->dev, "missing RPMh resource address for %s, skipping\n",
+					 rpmh_clk->res_name);
+			hw_clks[i] = NULL;
+			continue;
 		}
 
 		data = cmd_db_read_aux_data(rpmh_clk->res_name, &aux_data_len);
