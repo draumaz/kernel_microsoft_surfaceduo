@@ -3563,9 +3563,14 @@ static int dsi_display_get_clocks_count(struct dsi_display *display,
 	if (display->fw)
 		return dsi_parser_count_strings(display->parser_node,
 			dsi_clk_name);
-	else
-		return of_property_count_strings(display->panel_node,
-			dsi_clk_name);
+	else {
+		struct device_node *np = display->panel_node;
+
+		if (display->disp_node &&
+		    !of_find_property(np, dsi_clk_name, NULL))
+			np = display->disp_node;
+		return of_property_count_strings(np, dsi_clk_name);
+	}
 }
 
 static void dsi_display_get_clock_name(struct dsi_display *display,
@@ -3575,9 +3580,15 @@ static void dsi_display_get_clock_name(struct dsi_display *display,
 	if (display->fw)
 		dsi_parser_read_string_index(display->parser_node,
 			dsi_clk_name, index, clk_name);
-	else
-		of_property_read_string_index(display->panel_node,
+	else {
+		struct device_node *np = display->panel_node;
+
+		if (display->disp_node &&
+		    !of_find_property(np, dsi_clk_name, NULL))
+			np = display->disp_node;
+		of_property_read_string_index(np,
 			dsi_clk_name, index, clk_name);
+	}
 }
 
 static int dsi_display_clocks_init(struct dsi_display *display)
@@ -3602,10 +3613,19 @@ static int dsi_display_clocks_init(struct dsi_display *display)
 	struct dsi_dyn_clk_caps *dyn_clk_caps = &(display->panel->dyn_clk_caps);
 	char *dsi_clock_name;
 
-	if (!strcmp(display->display_type, "primary"))
+	if (!strcmp(display->display_type, "primary")) {
 		dsi_clock_name = "qcom,dsi-select-clocks";
-	else
-		dsi_clock_name = "qcom,dsi-select-sec-clocks";
+	} else {
+		struct device_node *np = display->panel_node;
+
+		if (display->disp_node &&
+		    !of_find_property(np, "qcom,dsi-select-sec-clocks", NULL))
+			np = display->disp_node;
+		if (of_find_property(np, "qcom,dsi-select-sec-clocks", NULL))
+			dsi_clock_name = "qcom,dsi-select-sec-clocks";
+		else
+			dsi_clock_name = "qcom,dsi-select-clocks";
+	}
 
 	num_clk = dsi_display_get_clocks_count(display, dsi_clock_name);
 
@@ -4234,12 +4254,16 @@ static int dsi_display_get_phandle_index(
 	if (index >= count)
 		goto end;
 
-	if (display->fw)
+	if (display->fw) {
 		rc = dsi_parser_read_u32_array(display->parser_node,
 			propname, val, count);
-	else
+	} else {
+		if (display->disp_node &&
+		    !of_find_property(disp_node, propname, NULL))
+			disp_node = display->disp_node;
 		rc = of_property_read_u32_array(disp_node, propname,
 			val, count);
+	}
 	if (rc)
 		goto end;
 
@@ -4257,9 +4281,14 @@ static int dsi_display_get_phandle_count(struct dsi_display *display,
 	if (display->fw)
 		return dsi_parser_count_u32_elems(display->parser_node,
 				propname);
-	else
-		return of_property_count_u32_elems(display->panel_node,
-				propname);
+	else {
+		struct device_node *np = display->panel_node;
+
+		if (display->disp_node &&
+		    !of_find_property(np, propname, NULL))
+			np = display->disp_node;
+		return of_property_count_u32_elems(np, propname);
+	}
 }
 
 static int dsi_display_parse_dt(struct dsi_display *display)
@@ -4273,8 +4302,21 @@ static int dsi_display_parse_dt(struct dsi_display *display)
 		dsi_ctrl_name = "qcom,dsi-ctrl-num";
 		dsi_phy_name = "qcom,dsi-phy-num";
 	} else {
-		dsi_ctrl_name = "qcom,dsi-sec-ctrl-num";
-		dsi_phy_name = "qcom,dsi-sec-phy-num";
+		struct device_node *np = display->panel_node;
+
+		if (display->disp_node &&
+		    !of_find_property(np, "qcom,dsi-sec-ctrl-num", NULL))
+			np = display->disp_node;
+		if (of_find_property(np, "qcom,dsi-sec-ctrl-num", NULL)) {
+			dsi_ctrl_name = "qcom,dsi-sec-ctrl-num";
+			dsi_phy_name = "qcom,dsi-sec-phy-num";
+		} else {
+			/* Stock 4.14 dtbo uses qcom,dsi-ctrl-num on
+			 * secondary display entries too (value <1>).
+			 */
+			dsi_ctrl_name = "qcom,dsi-ctrl-num";
+			dsi_phy_name = "qcom,dsi-phy-num";
+		}
 	}
 
 	display->ctrl_count = dsi_display_get_phandle_count(display,
@@ -6209,6 +6251,7 @@ int dsi_display_dev_probe(struct platform_device *pdev)
 {
 	struct dsi_display *display = NULL;
 	struct device_node *node = NULL, *panel_node = NULL, *mdp_node = NULL;
+	struct device_node *disp_node = NULL;
 	int rc = 0, index = DSI_PRIMARY;
 	bool firm_req = false;
 	struct dsi_display_boot_param *boot_disp;
@@ -6235,9 +6278,13 @@ int dsi_display_dev_probe(struct platform_device *pdev)
 
 	mdp_node = of_parse_phandle(pdev->dev.of_node, "qcom,mdp", 0);
 	if (!mdp_node) {
-		DSI_ERR("mdp_node not found\n");
-		rc = -ENODEV;
-		goto end;
+		/* Stock 4.14 dtbo overlays dsi-display nodes without qcom,mdp */
+		mdp_node = of_find_compatible_node(NULL, NULL, "qcom,sde-kms");
+		if (!mdp_node) {
+			DSI_ERR("mdp_node not found\n");
+			rc = -ENODEV;
+			goto end;
+		}
 	}
 
 	display->trusted_vm_env = of_property_read_bool(mdp_node,
@@ -6266,6 +6313,35 @@ int dsi_display_dev_probe(struct platform_device *pdev)
 	} else {
 		panel_node = of_parse_phandle(node,
 				"qcom,dsi-default-panel", 0);
+		if (!panel_node) {
+			/* Stock 4.14 dtbo uses qcom,dsi-display-list instead
+			 * of a direct qcom,dsi-default-panel phandle.
+			 */
+			const char *disp_list = "qcom,dsi-display-list";
+			const char *disp_active = "qcom,dsi-display-active";
+			int count = of_count_phandle_with_args(node,
+					disp_list, NULL);
+			int i;
+
+			for (i = 0; i < count; i++) {
+				struct device_node *dn = of_parse_phandle(node,
+						disp_list, i);
+
+				if (!dn)
+					continue;
+				if (of_property_read_bool(dn, disp_active)) {
+					panel_node = of_parse_phandle(dn,
+						"qcom,dsi-panel", 0);
+					if (panel_node) {
+						disp_node = dn;
+						break;
+					}
+					of_node_put(dn);
+				} else {
+					of_node_put(dn);
+				}
+			}
+		}
 		if (!panel_node)
 			DSI_WARN("default panel not found\n");
 	}
@@ -6274,6 +6350,7 @@ int dsi_display_dev_probe(struct platform_device *pdev)
 	boot_disp->disp = display;
 
 	display->panel_node = panel_node;
+	display->disp_node = disp_node;
 	display->pdev = pdev;
 	display->boot_disp = boot_disp;
 #if defined(CONFIG_MACH_XIAOMI_VAYU) || defined(CONFIG_MACH_XIAOMI_NABU)
@@ -6287,6 +6364,7 @@ int dsi_display_dev_probe(struct platform_device *pdev)
 	/* initialize display in firmware callback */
 	if (!(boot_displays[DSI_PRIMARY].boot_disp_en ||
 			boot_displays[DSI_SECONDARY].boot_disp_en) &&
+			!panel_node &&
 			IS_ENABLED(CONFIG_DSI_PARSER) &&
 			!display->trusted_vm_env) {
 		if (!strcmp(display->display_type, "primary"))
@@ -6335,6 +6413,7 @@ int dsi_display_dev_remove(struct platform_device *pdev)
 
 	/* decrement ref count */
 	of_node_put(display->panel_node);
+	of_node_put(display->disp_node);
 
 	if (display->dma_cmd_workq) {
 		flush_workqueue(display->dma_cmd_workq);
