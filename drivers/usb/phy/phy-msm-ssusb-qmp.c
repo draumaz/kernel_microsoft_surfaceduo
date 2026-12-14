@@ -767,6 +767,12 @@ static int msm_ssphy_qmp_notify_connect(struct usb_phy *uphy,
 	return 0;
 }
 
+static int msm_ssphy_qmp_vbus_notifier(struct notifier_block *nb,
+		unsigned long event, void *ptr)
+{
+	return 0;
+}
+
 static int msm_ssphy_qmp_notify_disconnect(struct usb_phy *uphy,
 				       enum usb_device_speed speed)
 {
@@ -1101,6 +1107,7 @@ static int msm_ssphy_qmp_probe(struct platform_device *pdev)
 	phy->phy.set_suspend		= msm_ssphy_qmp_set_suspend;
 	phy->phy.notify_connect		= msm_ssphy_qmp_notify_connect;
 	phy->phy.notify_disconnect	= msm_ssphy_qmp_notify_disconnect;
+	phy->phy.vbus_nb.notifier_call = msm_ssphy_qmp_vbus_notifier;
 
 	ret = usb_add_phy_dev(&phy->phy);
 
