@@ -681,6 +681,25 @@ static struct snd_soc_dapm_route wcd_audio_paths_tavil[] = {
 	{"MIC BIAS2", NULL, "MCLK TX"},
 	{"MIC BIAS3", NULL, "MCLK TX"},
 	{"MIC BIAS4", NULL, "MCLK TX"},
+	/*
+	 * The stock 4.14 DT routes microphones through the MIC BIAS supply
+	 * widgets (e.g. DMIC1 <- MIC BIAS1 <- Digital Mic1).  The 5.4 ASoC
+	 * core rejects the non-supply -> supply half of those routes and
+	 * skips supply paths when resolving signal connectivity, so the
+	 * codec DMIC1 ADC never sees a source endpoint and stays powered off
+	 * (capture records silence).  Add the direct machine-mic -> codec-pin
+	 * routes as well; the DT bias routes still provide the supply link.
+	 */
+	{"DMIC0", NULL, "Digital Mic0"},
+	{"DMIC1", NULL, "Digital Mic1"},
+	{"DMIC2", NULL, "Digital Mic2"},
+	{"DMIC3", NULL, "Digital Mic3"},
+	{"DMIC4", NULL, "Digital Mic4"},
+	{"DMIC5", NULL, "Digital Mic5"},
+	{"AMIC2", NULL, "Headset Mic"},
+	{"AMIC3", NULL, "ANCRight Headset Mic"},
+	{"AMIC4", NULL, "ANCLeft Headset Mic"},
+	{"AMIC5", NULL, "Handset Mic"},
 };
 
 static struct afe_clk_set mi2s_clk[MI2S_MAX] = {
