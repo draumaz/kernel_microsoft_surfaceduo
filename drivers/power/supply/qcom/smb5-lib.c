@@ -2496,7 +2496,33 @@ int smblib_get_prop_batt_capacity(struct smb_charger *chg,
 
 	rc = smblib_get_prop_from_bms(chg, SMB5_QG_CAPACITY, &val->intval);
 	if (rc == -ENODEV) {
-		/* Surface Duo uses dual bq27742 fuel gauges; fallback until wired */
+		/*
+		 * Surface Duo uses two TI bq27742 fuel gauges (one per pack)
+		 * instead of the PMIC's internal FG.  Average their reported
+		 * capacity when the BMS channel is not available.
+		 */
+		struct power_supply *fg0 = power_supply_get_by_name("bq27742-0");
+		struct power_supply *fg1 = power_supply_get_by_name("bq27742-1");
+		union power_supply_propval p0 = {0, }, p1 = {0, };
+		bool ok0 = fg0 && !power_supply_get_property(fg0,
+				POWER_SUPPLY_PROP_CAPACITY, &p0);
+		bool ok1 = fg1 && !power_supply_get_property(fg1,
+				POWER_SUPPLY_PROP_CAPACITY, &p1);
+
+		if (ok0 && ok1) {
+			val->intval = (p0.intval + p1.intval) / 2;
+			rc = 0;
+		} else if (ok0 || ok1) {
+			val->intval = ok0 ? p0.intval : p1.intval;
+			rc = 0;
+		}
+		if (fg0)
+			power_supply_put(fg0);
+		if (fg1)
+			power_supply_put(fg1);
+		if (rc == 0)
+			return 0;
+		/* Last resort while the gauges are not probed yet */
 		val->intval = 50;
 		return 0;
 	}
