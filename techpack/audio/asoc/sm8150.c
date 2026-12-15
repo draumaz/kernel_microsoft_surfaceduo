@@ -30,6 +30,7 @@
 #include "codecs/wcd934x/wcd934x.h"
 #include "codecs/wcd934x/wcd934x-mbhc.h"
 #include "codecs/wsa881x.h"
+#include <dt-bindings/sound/audio-codec-port-types.h>
 #include <asoc/wcd-mbhc-v2.h>
 #include "msm_sm8150_dailink.h"
 
@@ -184,6 +185,13 @@ struct msm_asoc_mach_data {
 struct msm_asoc_wcd93xx_codec {
 	void* (*get_afe_config_fn)(struct snd_soc_component *component,
 				   enum afe_config_type config_type);
+};
+
+#define DEV_NAME_STR_LEN 32
+
+struct msm_wsa881x_dev_info {
+	struct device_node *of_node;
+	u32 index;
 };
 
 static const char *const pin_states[] = {"sleep", "i2s-active",
@@ -620,12 +628,14 @@ static int msm_hifi_control;
 static bool is_wsa8810;
 static bool codec_reg_done;
 static struct msm_asoc_wcd93xx_codec msm_codec_fn;
+static struct snd_soc_aux_dev *msm_aux_dev;
+static struct snd_soc_codec_conf *msm_codec_conf;
 
 static void *def_wcd_mbhc_cal(void);
 static int msm_snd_enable_codec_ext_clk(struct snd_soc_component *component,
 					int enable, bool dapm);
 #if !defined(CONFIG_MACH_XIAOMI_SM8150)
-static int msm_wsa881x_init(struct snd_soc_pcm_runtime *rtd);
+static int msm_wsa881x_init(struct snd_soc_component *component);
 #endif
 
 /*
@@ -6223,9 +6233,6 @@ static struct snd_soc_dai_link msm_tavil_be_dai_links[] = {
 		.no_pcm = 1,
 		.dpcm_capture = 1,
 		.id = MSM_BACKEND_DAI_SLIMBUS_0_TX,
-#if !defined(CONFIG_MACH_XIAOMI_SM8150)
-		.init = msm_wsa881x_init,
-#endif
 		.be_hw_params_fixup = msm_be_hw_params_fixup,
 		.ignore_suspend = 1,
 		.ops = &msm_be_ops,
@@ -7178,73 +7185,64 @@ static struct snd_soc_card *populate_snd_card_dailinks(struct device *dev)
 }
 
 #if !defined(CONFIG_MACH_XIAOMI_SM8150)
-static int msm_wsa881x_init(struct snd_soc_pcm_runtime *rtd)
+static int msm_wsa881x_init(struct snd_soc_component *component)
 {
 	u8 spkleft_ports[WSA881X_MAX_SWR_PORTS] = {100, 101, 102, 106};
 	u8 spkright_ports[WSA881X_MAX_SWR_PORTS] = {103, 104, 105, 107};
+	u8 spkleft_port_types[WSA881X_MAX_SWR_PORTS] = {SPKR_L, SPKR_L_COMP,
+							SPKR_L_BOOST, SPKR_L_VI};
+	u8 spkright_port_types[WSA881X_MAX_SWR_PORTS] = {SPKR_R, SPKR_R_COMP,
+							SPKR_R_BOOST, SPKR_R_VI};
 	unsigned int ch_rate[WSA881X_MAX_SWR_PORTS] = {2400, 600, 300, 1200};
 	unsigned int ch_mask[WSA881X_MAX_SWR_PORTS] = {0x1, 0xF, 0x3, 0x3};
-	struct snd_soc_component *component = NULL;
-	struct msm_asoc_mach_data *pdata = snd_soc_card_get_drvdata(rtd->card);
-	struct snd_soc_dapm_context *dapm = NULL;
-	int wsa_active_devs = 0;
+	struct msm_asoc_mach_data *pdata;
+	struct snd_soc_dapm_context *dapm;
+	int ret = 0;
 
-	if (pdata->wsa_max_devs > 0) {
-		component = snd_soc_rtdcom_lookup(rtd, "wsa-codec.1");
-		if (!component)
-			component = snd_soc_rtdcom_lookup(rtd, "wsa-codec.3");
-
-		if (component) {
-			dapm = snd_soc_component_get_dapm(component);
-
-			wsa881x_set_channel_map(component, &spkleft_ports[0],
-					WSA881X_MAX_SWR_PORTS, &ch_mask[0],
-					&ch_rate[0], NULL);
-			if (dapm->component) {
-				snd_soc_dapm_ignore_suspend(dapm, "SpkrLeft IN");
-				snd_soc_dapm_ignore_suspend(dapm, "SpkrLeft SPKR");
-			}
-
-			wsa881x_codec_info_create_codec_entry(pdata->codec_root,
-								component);
-
-			if (!strcmp(component->name, WSA8810_NAME_1) ||
-				!strcmp(component->name, WSA8810_NAME_2))
-				is_wsa8810 = true;
-
-			wsa_active_devs++;
-		} else {
-			pr_err("%s: wsa-codec.1 and wsa-codec.3 component are NULL\n", __func__);
-		}
+	if (!component) {
+		pr_err("%s component is NULL\n", __func__);
+		return -EINVAL;
 	}
+	dapm = snd_soc_component_get_dapm(component);
 
-	/* If current platform has more than one WSA */
-	if (pdata->wsa_max_devs > wsa_active_devs) {
-		component = snd_soc_rtdcom_lookup(rtd, "wsa-codec.2");
-		if (!component)
-			component = snd_soc_rtdcom_lookup(rtd, "wsa-codec.4");
-
-		if (!component) {
-			pr_err("%s: %d WSA is found. Expect %d WSA.",
-				__func__, wsa_active_devs, pdata->wsa_max_devs);
-			return -EINVAL;
+	if (!strcmp(component->name_prefix, "SpkrLeft")) {
+		dev_dbg(component->dev, "%s: setting left ch map to codec %s\n",
+			__func__, component->name);
+		wsa881x_set_channel_map(component, &spkleft_ports[0],
+				WSA881X_MAX_SWR_PORTS, &ch_mask[0],
+				&ch_rate[0], &spkleft_port_types[0]);
+		if (dapm->component) {
+			snd_soc_dapm_ignore_suspend(dapm, "SpkrLeft IN");
+			snd_soc_dapm_ignore_suspend(dapm, "SpkrLeft SPKR");
 		}
-
-		dapm = snd_soc_component_get_dapm(component);
-
+	} else if (!strcmp(component->name_prefix, "SpkrRight")) {
+		dev_dbg(component->dev, "%s: setting right ch map to codec %s\n",
+			__func__, component->name);
 		wsa881x_set_channel_map(component, &spkright_ports[0],
 				WSA881X_MAX_SWR_PORTS, &ch_mask[0],
-				&ch_rate[0], NULL);
+				&ch_rate[0], &spkright_port_types[0]);
 		if (dapm->component) {
 			snd_soc_dapm_ignore_suspend(dapm, "SpkrRight IN");
 			snd_soc_dapm_ignore_suspend(dapm, "SpkrRight SPKR");
 		}
-
-		wsa881x_codec_info_create_codec_entry(pdata->codec_root,
-						      component);
+	} else {
+		dev_err(component->dev, "%s: wrong codec name %s\n", __func__,
+			component->name);
+		ret = -EINVAL;
+		goto err;
 	}
 
-	return 0;
+	if (!strcmp(component->name, WSA8810_NAME_1) ||
+	    !strcmp(component->name, WSA8810_NAME_2))
+		is_wsa8810 = true;
+
+	pdata = snd_soc_card_get_drvdata(component->card);
+	if (pdata && pdata->codec_root)
+		wsa881x_codec_info_create_codec_entry(pdata->codec_root,
+						      component);
+
+err:
+	return ret;
 }
 #endif
 
@@ -7397,6 +7395,93 @@ static int msm_audio_ssr_register(struct device *dev)
 	return ret;
 }
 
+static int msm_init_wsa_dev(struct platform_device *pdev,
+				struct snd_soc_card *card)
+{
+	struct device_node *wsa_of_node;
+	const char *wsa_auxdev_name_prefix = NULL;
+	u32 wsa_max_devs;
+	u32 wsa_dev_cnt;
+	int i;
+	int ret = 0;
+
+	ret = of_property_read_u32(pdev->dev.of_node,
+				   "qcom,wsa-max-devs", &wsa_max_devs);
+	if (ret) {
+		dev_info(&pdev->dev,
+			 "%s: wsa-max-devs property missing in DT %s, ret = %d\n",
+			 __func__, pdev->dev.of_node->full_name, ret);
+		card->num_aux_devs = 0;
+		return 0;
+	}
+	if (wsa_max_devs == 0) {
+		dev_warn(&pdev->dev,
+			 "%s: Max WSA devices is 0 for this target?\n",
+			 __func__);
+		card->num_aux_devs = 0;
+		return 0;
+	}
+
+	wsa_dev_cnt = of_count_phandle_with_args(pdev->dev.of_node,
+						 "qcom,wsa-devs", NULL);
+	if (wsa_dev_cnt <= 0) {
+		dev_warn(&pdev->dev, "%s: No wsa device defined in DT.\n",
+			 __func__);
+		goto err;
+	}
+	if (wsa_dev_cnt < wsa_max_devs)
+		wsa_max_devs = wsa_dev_cnt;
+
+	ret = of_property_count_strings(pdev->dev.of_node,
+					"qcom,wsa-aux-dev-prefix");
+	if (ret != wsa_max_devs) {
+		dev_err(&pdev->dev,
+			"%s: expecting %u wsa prefix. Defined only %d in DT\n",
+			__func__, wsa_max_devs, ret);
+		ret = -EINVAL;
+		goto err;
+	}
+
+	msm_aux_dev = devm_kcalloc(&pdev->dev, wsa_max_devs,
+				   sizeof(*msm_aux_dev), GFP_KERNEL);
+	msm_codec_conf = devm_kcalloc(&pdev->dev, wsa_max_devs,
+				      sizeof(*msm_codec_conf), GFP_KERNEL);
+	if (!msm_aux_dev || !msm_codec_conf) {
+		ret = -ENOMEM;
+		goto err;
+	}
+
+	for (i = 0; i < wsa_max_devs; i++) {
+		wsa_of_node = of_parse_phandle(pdev->dev.of_node,
+					       "qcom,wsa-devs", i);
+		if (!wsa_of_node) {
+			ret = -EINVAL;
+			goto err;
+		}
+		ret = of_property_read_string_index(pdev->dev.of_node,
+						    "qcom,wsa-aux-dev-prefix",
+						    i, &wsa_auxdev_name_prefix);
+		if (ret) {
+			ret = -EINVAL;
+			goto err;
+		}
+		msm_aux_dev[i].dlc.of_node = wsa_of_node;
+		msm_aux_dev[i].init = msm_wsa881x_init;
+		msm_codec_conf[i].of_node = wsa_of_node;
+		msm_codec_conf[i].name_prefix = wsa_auxdev_name_prefix;
+	}
+	card->num_aux_devs = wsa_max_devs;
+	card->num_configs = wsa_max_devs;
+	card->aux_dev = msm_aux_dev;
+	card->codec_conf = msm_codec_conf;
+
+	dev_info(&pdev->dev, "%s: registered %u WSA auxiliary device(s)\n",
+		 __func__, wsa_max_devs);
+	return 0;
+err:
+	return ret;
+}
+
 static int msm_asoc_machine_probe(struct platform_device *pdev)
 {
 	struct snd_soc_card *card;
@@ -7475,9 +7560,24 @@ static int msm_asoc_machine_probe(struct platform_device *pdev)
 		pdata->wsa_max_devs = 0;
 	}
 
+	/*
+	 * Register the WSA codecs as ASoC auxiliary devices.  The stock
+	 * 4.14 Surface Duo DT uses qcom,wsa-devs / qcom,wsa-aux-dev-prefix
+	 * (not a DAI-link codec), so this is required for the speaker
+	 * widgets to be part of the card.
+	 */
+	ret = msm_init_wsa_dev(pdev, card);
+	if (ret)
+		goto err;
+
 	ret = devm_snd_soc_register_card(&pdev->dev, card);
 	if (ret == -EPROBE_DEFER) {
-		if (codec_reg_done)
+		/*
+		 * A missing WCD codec is fatal (avoid a permanent defer), but
+		 * an expected WSA codec probes later from the SLIMbus/SWR
+		 * master; keep deferring until it is available.
+		 */
+		if (codec_reg_done && pdata->wsa_max_devs == 0)
 			ret = -EINVAL;
 		goto err;
 	} else if (ret) {

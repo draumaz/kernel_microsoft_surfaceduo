@@ -1591,11 +1591,23 @@ static int wsa881x_swr_probe(struct swr_device *pdev)
 	ret = of_property_read_string(pdev->dev.of_node,
 			"qcom,wsa-prefix", &wsa881x_name_prefix_of);
 	if (ret) {
-		dev_err(&pdev->dev,
-			"%s: Looking up %s property in node %s failed\n",
-			__func__, "qcom,wsa-prefix",
-			pdev->dev.of_node->full_name);
-		goto dev_err;
+		u32 reg = 0;
+
+		/*
+		 * The stock 4.14 Surface Duo DT/DTBO predates this property.
+		 * Derive the speaker prefix from the SoundWire address:
+		 * ...11/...13 are left, ...12/...14 are right.
+		 */
+		if (!of_property_read_u32_index(pdev->dev.of_node, "reg", 1,
+						&reg) &&
+		    ((reg & 0xff) == 0x12 || (reg & 0xff) == 0x14))
+			wsa881x_name_prefix_of = "SpkrRight";
+		else
+			wsa881x_name_prefix_of = "SpkrLeft";
+		dev_info(&pdev->dev,
+			 "%s: no qcom,wsa-prefix, using %s\n", __func__,
+			 wsa881x_name_prefix_of);
+		ret = 0;
 	}
 
 	wsa881x->driver = devm_kzalloc(&pdev->dev,
