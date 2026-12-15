@@ -1369,16 +1369,217 @@ int smblib_get_qc3_main_icl_offset(struct smb_charger *chg, int *offset_ua)
 	return 0;
 }
 
+#define SMB5_BQ_FG0_NAME	"bq27742-0"
+#define SMB5_BQ_FG1_NAME	"bq27742-1"
+#define SMB5_BQ_MAX_RSOC_JUMP	10
+
+/*
+ * The stock Surface Duo 4.14 DTBO overrides the PMIC charger/fuel-gauge nodes
+ * with the old 4.14 io-channel lists, so the 5.4 smb5 QG IIO channels never
+ * resolve.  The actual battery gauges on this board are the two TI bq27742
+ * packs (one per battery).  Aggregate their properties as a fallback so the
+ * battery power supply exposes capacity, voltage, current, temperature and
+ * charge counters instead of failing every property read.
+ */
+static int smblib_bq_combined_prop(enum power_supply_property psp,
+				   bool sum, int *val)
+{
+	struct power_supply *fg0, *fg1;
+	union power_supply_propval p0 = {0, }, p1 = {0, };
+	bool ok0 = false, ok1 = false;
+	int rc = -ENODATA;
+
+	fg0 = power_supply_get_by_name(SMB5_BQ_FG0_NAME);
+	fg1 = power_supply_get_by_name(SMB5_BQ_FG1_NAME);
+
+	if (fg0)
+		ok0 = !power_supply_get_property(fg0, psp, &p0);
+	if (fg1)
+		ok1 = !power_supply_get_property(fg1, psp, &p1);
+
+	if (fg0)
+		power_supply_put(fg0);
+	if (fg1)
+		power_supply_put(fg1);
+
+	if (ok0 && ok1) {
+		*val = sum ? (p0.intval + p1.intval) :
+			     ((p0.intval + p1.intval) / 2);
+		rc = 0;
+	} else if (ok0) {
+		*val = p0.intval;
+		rc = 0;
+	} else if (ok1) {
+		*val = p1.intval;
+		rc = 0;
+	}
+
+	return rc;
+}
+
+static int smblib_bq_combined_capacity(int *val)
+{
+	struct power_supply *fg0, *fg1;
+	union power_supply_propval p = {0, };
+	int full_sum = 0, now_sum = 0, pairs = 0;
+	int cap_sum = 0, cap_cnt = 0;
+	long long now_ll, full_ll;
+	int rc = -ENODATA;
+	static int previous_rsoc = -1;
+	int rsoc, diff;
+
+	fg0 = power_supply_get_by_name(SMB5_BQ_FG0_NAME);
+	fg1 = power_supply_get_by_name(SMB5_BQ_FG1_NAME);
+
+	if (fg0) {
+		bool ok_full = !power_supply_get_property(fg0,
+					POWER_SUPPLY_PROP_CHARGE_FULL, &p);
+		int full = p.intval;
+
+		p.intval = 0;
+		if (ok_full && !power_supply_get_property(fg0,
+					POWER_SUPPLY_PROP_CHARGE_NOW, &p)) {
+			full_sum += full;
+			now_sum += p.intval;
+			pairs++;
+		}
+		if (!power_supply_get_property(fg0,
+					POWER_SUPPLY_PROP_CAPACITY, &p)) {
+			cap_sum += p.intval;
+			cap_cnt++;
+		}
+		power_supply_put(fg0);
+	}
+
+	if (fg1) {
+		bool ok_full = !power_supply_get_property(fg1,
+					POWER_SUPPLY_PROP_CHARGE_FULL, &p);
+		int full = p.intval;
+
+		p.intval = 0;
+		if (ok_full && !power_supply_get_property(fg1,
+					POWER_SUPPLY_PROP_CHARGE_NOW, &p)) {
+			full_sum += full;
+			now_sum += p.intval;
+			pairs++;
+		}
+		if (!power_supply_get_property(fg1,
+					POWER_SUPPLY_PROP_CAPACITY, &p)) {
+			cap_sum += p.intval;
+			cap_cnt++;
+		}
+		power_supply_put(fg1);
+	}
+
+	if (pairs && full_sum > 0) {
+		/* Match stock 4.14 dual-pack combined RSOC calculation */
+		now_ll = now_sum;
+		full_ll = full_sum;
+		if ((full_ll - now_ll) > (full_ll / 100))
+			rsoc = (int)(((now_ll * 100) + (full_ll >> 1)) /
+					full_ll);
+		else
+			rsoc = (int)((now_ll * 100) / full_ll);
+
+		if (rsoc < 0 || rsoc > 100 ||
+		    (previous_rsoc >= 0 &&
+		     ((diff = rsoc - previous_rsoc) < 0 ? -diff : diff) >
+		      SMB5_BQ_MAX_RSOC_JUMP)) {
+			if (previous_rsoc >= 0)
+				rsoc = previous_rsoc;
+			else if (rsoc < 0)
+				rsoc = 0;
+			else if (rsoc > 100)
+				rsoc = 100;
+		} else {
+			previous_rsoc = rsoc;
+		}
+		*val = rsoc;
+		rc = 0;
+	} else if (cap_cnt) {
+		*val = cap_sum / cap_cnt;
+		rc = 0;
+	}
+
+	return rc;
+}
+
+static int smblib_get_prop_from_bq(struct smb_charger *chg,
+				   int channel, int *val)
+{
+	int rc;
+
+	switch (channel) {
+	case SMB5_QG_CAPACITY:
+	case SMB5_QG_REAL_CAPACITY:
+		return smblib_bq_combined_capacity(val);
+	case SMB5_QG_CC_SOC:
+		rc = smblib_bq_combined_capacity(val);
+		if (!rc)
+			*val *= 100;
+		return rc;
+	case SMB5_QG_CURRENT_NOW:
+		rc = smblib_bq_combined_prop(
+				POWER_SUPPLY_PROP_CURRENT_NOW, true, val);
+		if (!rc)
+			*val = -*val;
+		return rc;
+	case SMB5_QG_VOLTAGE_NOW:
+		return smblib_bq_combined_prop(
+				POWER_SUPPLY_PROP_VOLTAGE_NOW, false, val);
+	case SMB5_QG_TEMP:
+		return smblib_bq_combined_prop(
+				POWER_SUPPLY_PROP_TEMP, false, val);
+	case SMB5_QG_CHARGE_FULL:
+	case SMB5_QG_CHARGE_FULL_DESIGN:
+		/* Stock 4.14 reports combined learned full charge here */
+		return smblib_bq_combined_prop(
+				POWER_SUPPLY_PROP_CHARGE_FULL, true, val);
+	case SMB5_QG_CHARGE_COUNTER:
+		return smblib_bq_combined_prop(
+				POWER_SUPPLY_PROP_CHARGE_NOW, true, val);
+	case SMB5_QG_CYCLE_COUNT:
+		return smblib_bq_combined_prop(
+				POWER_SUPPLY_PROP_CYCLE_COUNT, false, val);
+	case SMB5_QG_DEBUG_BATTERY:
+		rc = smblib_bq_combined_prop(
+				POWER_SUPPLY_PROP_PRESENT, false, val);
+		if (rc < 0)
+			return rc;
+		*val = *val ? 0 : 1;
+		return 0;
+	case SMB5_QG_RESISTANCE_ID:
+		/* bq27742 does not expose the PMIC FG batt-id */
+		*val = 0;
+		return 0;
+	case SMB5_QG_TIME_TO_FULL_NOW:
+		/* Match stock Surface Duo battery psy (unknown) */
+		*val = -1;
+		return 0;
+	case SMB5_QG_VOLTAGE_MAX:
+		/*
+		 * Only used by the charge-termination workaround; the PMIC
+		 * profile/float target is 4.4 V on this platform.
+		 */
+		*val = 4400000;
+		return 0;
+	default:
+		return -ENODATA;
+	}
+}
+
 int smblib_get_prop_from_bms(struct smb_charger *chg,
 				int channel, int *val)
 {
 	int rc;
 
 	if (IS_ERR_OR_NULL(chg->iio_chan_list_qg))
-		return -ENODEV;
+		return smblib_get_prop_from_bq(chg, channel, val);
 
 	rc = iio_read_channel_processed(chg->iio_chan_list_qg[channel],
 		val);
+	if (rc == -ENODEV)
+		return smblib_get_prop_from_bq(chg, channel, val);
 
 	return rc < 0 ? rc : 0;
 }
@@ -2495,39 +2696,11 @@ int smblib_get_prop_batt_capacity(struct smb_charger *chg,
 	}
 
 	rc = smblib_get_prop_from_bms(chg, SMB5_QG_CAPACITY, &val->intval);
-	if (rc == -ENODEV) {
-		/*
-		 * Surface Duo uses two TI bq27742 fuel gauges (one per pack)
-		 * instead of the PMIC's internal FG.  Average their reported
-		 * capacity when the BMS channel is not available.
-		 */
-		struct power_supply *fg0 = power_supply_get_by_name("bq27742-0");
-		struct power_supply *fg1 = power_supply_get_by_name("bq27742-1");
-		union power_supply_propval p0 = {0, }, p1 = {0, };
-		bool ok0 = fg0 && !power_supply_get_property(fg0,
-				POWER_SUPPLY_PROP_CAPACITY, &p0);
-		bool ok1 = fg1 && !power_supply_get_property(fg1,
-				POWER_SUPPLY_PROP_CAPACITY, &p1);
-
-		if (ok0 && ok1) {
-			val->intval = (p0.intval + p1.intval) / 2;
-			rc = 0;
-		} else if (ok0 || ok1) {
-			val->intval = ok0 ? p0.intval : p1.intval;
-			rc = 0;
-		}
-		if (fg0)
-			power_supply_put(fg0);
-		if (fg1)
-			power_supply_put(fg1);
-		if (rc == 0)
-			return 0;
+	if (rc < 0) {
 		/* Last resort while the gauges are not probed yet */
 		val->intval = 50;
 		return 0;
 	}
-	if (rc < 0)
-		smblib_err(chg, "Couldn't get capacity prop rc=%d\n", rc);
 
 #ifdef CONFIG_MACH_XIAOMI_SM8150
 	if (val->intval == 0)
@@ -10777,7 +10950,8 @@ static void smblib_chg_termination_work(struct work_struct *work)
 	if ((rc < 0) || (val < 100)) {
 		vote(chg->usb_icl_votable, CHG_TERMINATION_VOTER, false, 0);
 		vote(chg->dc_suspend_votable, CHG_TERMINATION_VOTER, false, 0);
-		smblib_err(chg, "Couldn't read SOC value, rc=%d\n", rc);
+		if (rc < 0)
+			smblib_err(chg, "Couldn't read SOC value, rc=%d\n", rc);
 		goto out;
 	}
 

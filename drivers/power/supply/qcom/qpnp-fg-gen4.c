@@ -2933,6 +2933,15 @@ static int fg_gen4_charge_full_update(struct fg_dev *fg)
 	if (!batt_psy_initialized(fg))
 		return 0;
 
+	/*
+	 * Without a loaded battery profile the recharge-SOC IIO channel is
+	 * unavailable and this work has no meaningful SOC/full data.  The
+	 * Surface Duo gauges its battery with the two bq27742 packs instead,
+	 * so skip instead of logging an error on every delta-SOC update.
+	 */
+	if (fg->profile_load_status != PROFILE_LOADED)
+		return 0;
+
 	mutex_lock(&fg->charge_full_lock);
 	vote(fg->delta_bsoc_irq_en_votable, DELTA_BSOC_IRQ_VOTER,
 		fg->charge_done, 0);
