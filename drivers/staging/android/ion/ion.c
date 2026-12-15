@@ -72,14 +72,22 @@ static unsigned int ion_legacy_heap_mask(unsigned int mask)
 	unsigned int out = mask;
 	int i;
 
+	/* Clear all legacy bits first so one mapping cannot clear a bit that
+	 * another mapping has just produced (adjacent legacy IDs like CP_MM,
+	 * SECURE and SECURE_DISPLAY previously collapsed into one bit).
+	 */
+	for (i = 0; i < ARRAY_SIZE(legacy_to_new); i++) {
+		u8 legacy = legacy_to_new[i][0];
+
+		if (mask & ION_BIT(legacy))
+			out &= ~ION_BIT(legacy);
+	}
 	for (i = 0; i < ARRAY_SIZE(legacy_to_new); i++) {
 		u8 legacy = legacy_to_new[i][0];
 		u8 new_bit = legacy_to_new[i][1];
 
-		if (mask & ION_BIT(legacy)) {
-			out &= ~ION_BIT(legacy);
+		if (mask & ION_BIT(legacy))
 			out |= ION_BIT(new_bit);
-		}
 	}
 
 	return out;
