@@ -121,6 +121,26 @@ static struct bt_power_vreg_data bt_vregs_info_qca6xx0[] = {
 		{BT_VDD_IPA_2p2, BT_VDD_IPA_2p2_CURRENT}},
 };
 
+/* Surface Duo stock 4.14 dtbo uses qca,bt-vdd-* supply names */
+static struct bt_power_vreg_data bt_vregs_info_qca_wcn3990[] = {
+	{NULL, "qca,bt-vdd-io",   1700000, 1900000, 0, false, false,
+		{BT_VDD_IO_LDO, BT_VDD_IO_LDO_CURRENT}},
+	{NULL, "qca,bt-vdd-xtal", 1700000, 1900000, 0, false, false,
+		{BT_VDD_XTAL_LDO, BT_VDD_XTAL_LDO_CURRENT}},
+	{NULL, "qca,bt-vdd-core", 1245000, 1350000, 0, false, false,
+		{BT_VDD_CORE_LDO, BT_VDD_CORE_LDO_CURRENT}},
+	{NULL, "qca,bt-vdd-pa",   0,       0,       0, false, false,
+		{BT_VDD_PA_LDO, BT_VDD_PA_LDO_CURRENT}},
+	{NULL, "qca,bt-vdd-ldo",  3312000, 3312000, 0, false, false,
+		{BT_VDD_LDO, BT_VDD_LDO_CURRENT}},
+};
+
+static struct bt_power bt_vreg_info_qca_wcn3990 = {
+	.compatible = "qcom,wcn3990",
+	.vregs = bt_vregs_info_qca_wcn3990,
+	.num_vregs = ARRAY_SIZE(bt_vregs_info_qca_wcn3990),
+};
+
 // Regulator structure for WCN399x BT SoC series
 static struct bt_power bt_vreg_info_wcn399x = {
 	.compatible = "qcom,wcn3990",
@@ -183,6 +203,9 @@ static struct bt_power bt_vreg_info_wcn6750 = {
 };
 
 static const struct of_device_id bt_power_match_table[] = {
+	{	.compatible = "qca,wcn3990", .data = &bt_vreg_info_qca_wcn3990},
+	{	.compatible = "qca,qca6174", .data = &bt_vreg_info_qca6174},
+	{	.compatible = "qca,qca6390", .data = &bt_vreg_info_qca6390},
 	{	.compatible = "qcom,qca6174", .data = &bt_vreg_info_qca6174},
 	{	.compatible = "qcom,wcn3990", .data = &bt_vreg_info_wcn399x},
 	{	.compatible = "qcom,qca6390", .data = &bt_vreg_info_qca6390},
@@ -735,6 +758,21 @@ static int bt_dt_parse_vreg_info(struct device *dev,
 			vreg->load_curr = be32_to_cpup(&prop[2]);
 			vreg->is_retention_supp = be32_to_cpup(&prop[3]);
 		}
+
+		/* Surface Duo stock 4.14 dtbo uses -voltage-level/-current-level */
+		snprintf(prop_name, sizeof(prop_name), "%s-voltage-level",
+			 vreg_name);
+		prop = of_get_property(dev->of_node, prop_name, &len);
+		if (prop && len == (2 * sizeof(__be32))) {
+			vreg->min_vol = be32_to_cpup(&prop[0]);
+			vreg->max_vol = be32_to_cpup(&prop[1]);
+		}
+		snprintf(prop_name, sizeof(prop_name), "%s-current-level",
+			 vreg_name);
+		if (!of_property_read_u32(dev->of_node, prop_name,
+					  &vreg->load_curr))
+			pr_debug("%s: %s current-level=%u\n", __func__,
+				 vreg_name, vreg->load_curr);
 
 		pr_debug("%s: Got regulator: %s, min_vol: %u, max_vol: %u, load_curr: %u,is_retention_supp: %u\n",
 			__func__, vreg->name, vreg->min_vol, vreg->max_vol,
