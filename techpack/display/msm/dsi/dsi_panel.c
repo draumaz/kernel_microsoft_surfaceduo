@@ -623,7 +623,13 @@ static int dsi_panel_update_backlight(struct dsi_panel *panel,
 	else
 		rc = mipi_dsi_dcs_set_display_brightness(dsi, bl_lvl);
 #else
-	rc = mipi_dsi_dcs_set_display_brightness(dsi, bl_lvl);
+	/*
+	 * The Qualcomm DSI panels expect the 16-bit brightness MSB first.
+	 * Since 5.4 the generic mipi_dsi_dcs_set_display_brightness() helper
+	 * sends LSB first; use the _large variant (MSB first) instead so the
+	 * backlight level is interpreted correctly.
+	 */
+	rc = mipi_dsi_dcs_set_display_brightness_large(dsi, bl_lvl);
 #endif
 
 	if (rc < 0)
