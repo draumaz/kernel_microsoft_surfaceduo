@@ -6808,6 +6808,7 @@ static int msm_populate_dai_link_component_of_node(
 	struct device_node *np = NULL;
 	struct snd_soc_dai_link_component *codecs_comp = NULL;
 	int codecs_enabled = 0;
+	int codecs_disabled = 0;
 
 	if (!cdev) {
 		pr_err("%s: Sound card device memory NULL\n", __func__);
@@ -6891,9 +6892,14 @@ static int msm_populate_dai_link_component_of_node(
 		}
 	}
 
-	/* In multi-codec scenario, check if codecs are enabled for this platform */
+	/* In multi-codec scenario, drop only codecs whose DT node is disabled.
+	 * Name-only codecs (e.g. the DAI-link tavil_codec) have no of_node and
+	 * must be preserved; counting only of_node entries used to compact
+	 * them out of the DAI link entirely.
+	 */
 	for (i = 0; i < card->num_links; i++) {
 		codecs_enabled = 0;
+		codecs_disabled = 0;
 		if (dai_link[i].num_codecs > 1) {
 			for (j = 0; j < dai_link[i].num_codecs; j++) {
 				if (!dai_link[i].codecs[j].of_node)
@@ -6905,35 +6911,39 @@ static int msm_populate_dai_link_component_of_node(
 						__func__,
 						np->full_name);
 					dai_link[i].codecs[j].of_node = NULL;
-					continue;
+					dai_link[i].codecs[j].name = NULL;
+					codecs_disabled++;
 				}
-
-				codecs_enabled++;
 			}
-			if (codecs_enabled > 0 &&
-				    codecs_enabled < dai_link[i].num_codecs) {
-				codecs_comp = devm_kzalloc(cdev,
-				    sizeof(struct snd_soc_dai_link_component)
-				    * codecs_enabled, GFP_KERNEL);
-				if (!codecs_comp) {
-					dev_err(cdev, "%s: %s dailink codec component alloc failed\n",
-						__func__, dai_link[i].name);
-					ret = -ENOMEM;
-					goto err;
-				}
-				index = 0;
+			if (codecs_disabled > 0) {
 				for (j = 0; j < dai_link[i].num_codecs; j++) {
-					if(dai_link[i].codecs[j].of_node) {
-						codecs_comp[index].of_node =
-						  dai_link[i].codecs[j].of_node;
-						codecs_comp[index].dai_name =
-						  dai_link[i].codecs[j].dai_name;
-						codecs_comp[index].name = NULL;
+					if (!dai_link[i].codecs[j].of_node &&
+					    !dai_link[i].codecs[j].name)
+						continue;
+					codecs_enabled++;
+				}
+				if (codecs_enabled > 0) {
+					codecs_comp = devm_kzalloc(cdev,
+					    sizeof(struct snd_soc_dai_link_component)
+					    * codecs_enabled, GFP_KERNEL);
+					if (!codecs_comp) {
+						dev_err(cdev, "%s: %s dailink codec component alloc failed\n",
+							__func__, dai_link[i].name);
+						ret = -ENOMEM;
+						goto err;
+					}
+					index = 0;
+					for (j = 0; j < dai_link[i].num_codecs; j++) {
+						if (!dai_link[i].codecs[j].of_node &&
+						    !dai_link[i].codecs[j].name)
+							continue;
+						codecs_comp[index] =
+							dai_link[i].codecs[j];
 						index++;
 					}
+					dai_link[i].codecs = codecs_comp;
+					dai_link[i].num_codecs = codecs_enabled;
 				}
-				dai_link[i].codecs = codecs_comp;
-				dai_link[i].num_codecs = codecs_enabled;
 			}
 		}
 	}
@@ -7506,6 +7516,13 @@ static int msm_asoc_machine_probe(struct platform_device *pdev)
 		goto err;
 	}
 	card->dev = &pdev->dev;
+	/*
+	 * The stock Surface Duo DTBO routing includes optional routes (e.g.
+	 * SpkrRight IN with a single WSA, supply-widget mic routes) that the
+	 * 5.4 ASoC core rejects.  Let the card register and keep the routes
+	 * that do resolve.
+	 */
+	card->disable_route_checks = true;
 	platform_set_drvdata(pdev, card);
 	snd_soc_card_set_drvdata(card, pdata);
 
