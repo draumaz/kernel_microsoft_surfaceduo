@@ -181,6 +181,29 @@ static int msm_vidc_legacy_vp9_to_std(int val)
 	}
 }
 
+static int msm_vidc_legacy_hevc_profile_to_std(int val)
+{
+	/* 4.14: MAIN=0, MAIN10=1, MAIN_STILL=2
+	 * 5.4:  MAIN=0, MAIN_STILL=1, MAIN10=2
+	 */
+	switch (val) {
+	case 1: return V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10;
+	case 2: return V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_STILL_PICTURE;
+	case 0:
+	default: return V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN;
+	}
+}
+
+static int msm_vidc_std_hevc_profile_to_legacy(int val)
+{
+	switch (val) {
+	case V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10: return 1;
+	case V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_STILL_PICTURE: return 2;
+	case V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN:
+	default: return 0;
+	}
+}
+
 static int msm_vidc_std_vp9_to_legacy(int val)
 {
 	return val == V4L2_MPEG_VIDEO_VP9_PROFILE_2 ? 2 : 1;
@@ -342,8 +365,13 @@ static int msm_vidc_compat_s_ctrl(struct msm_vidc_inst *inst,
 		break;
 	case VIDC_LEGACY_CTRL(40):
 		c.id = V4L2_CID_MPEG_VIDEO_HEVC_PROFILE;
+		c.value = msm_vidc_legacy_hevc_profile_to_std(control->value);
 		break;
 	case VIDC_LEGACY_CTRL(41):
+		/* 26 is the legacy UNKNOWN level; leave the driver default. */
+		if (control->value == 26 || control->value < 0 ||
+			control->value > 25)
+			return 0;
 		c.id = V4L2_CID_MPEG_VIDEO_HEVC_LEVEL;
 		c.value = control->value / 2;
 		rc = msm_comm_s_ctrl(inst, &c);
@@ -386,6 +414,12 @@ static int msm_vidc_compat_g_ctrl(struct msm_vidc_inst *inst,
 		rc = msm_vidc_get_ctrl_raw(inst, V4L2_CID_ROTATE, &v);
 		if (!rc)
 			control->value = v / 90;
+		return rc;
+	case VIDC_LEGACY_CTRL(40):
+		rc = msm_vidc_get_ctrl_raw(inst,
+			V4L2_CID_MPEG_VIDEO_HEVC_PROFILE, &v);
+		if (!rc)
+			control->value = msm_vidc_std_hevc_profile_to_legacy(v);
 		return rc;
 	case VIDC_LEGACY_CTRL(41):
 		rc = msm_vidc_get_ctrl_raw(inst,
