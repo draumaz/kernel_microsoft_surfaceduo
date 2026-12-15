@@ -101,6 +101,12 @@ static void dsi_setup_trigger_controls(struct dsi_ctrl_hw *ctrl,
 	reg &= ~(0x7 << 4);
 	reg |= (trigger_map[cfg->mdp_cmd_trigger] & 0x7) << 4;
 
+	/* MS_CHANGE: allow blocking DMA within frame for Duo command panels */
+	if (cfg->block_dma_within_frame)
+		reg |= BIT(12);
+	else
+		reg &= ~BIT(12);
+
 	DSI_W32(ctrl, DSI_TRIG_CTRL, reg);
 }
 

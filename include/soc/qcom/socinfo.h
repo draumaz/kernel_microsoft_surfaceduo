@@ -11,6 +11,7 @@
 #if IS_ENABLED(CONFIG_QCOM_SOCINFO)
 uint32_t socinfo_get_id(void);
 uint32_t socinfo_get_serial_number(void);
+uint32_t socinfo_get_platform_subtype(void);
 const char *socinfo_get_id_string(void);
 #if defined(CONFIG_MACH_XIAOMI_SM8150)
 #define HARDWARE_PLATFORM_UNKNOWN 0
@@ -49,6 +50,11 @@ static inline uint32_t socinfo_get_id(void)
 }
 
 static inline uint32_t socinfo_get_serial_number(void)
+{
+	return 0;
+}
+
+static inline uint32_t socinfo_get_platform_subtype(void)
 {
 	return 0;
 }

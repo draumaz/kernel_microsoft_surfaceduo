@@ -1776,6 +1776,17 @@ static int dsi_panel_parse_cmd_host_config(struct dsi_cmd_engine_cfg *cfg,
 			cfg->mdp_idle_ctrl_len = val;
 		}
 	}
+
+	/* MS_CHANGE: stock 4.14 Duo dtbo uses qcom,mdss-dsi-idle_ctrl */
+	{
+		u32 idle_ctrl = 0;
+
+		if (!utils->read_u32(utils->data, "qcom,mdss-dsi-idle_ctrl",
+				     &idle_ctrl) && idle_ctrl > 0) {
+			cfg->mdp_idle_ctrl_en = true;
+			cfg->mdp_idle_ctrl_len = idle_ctrl;
+		}
+	}
 error:
 	return rc;
 }
@@ -1829,6 +1840,9 @@ static int dsi_panel_parse_panel_mode(struct dsi_panel *panel)
 			       panel->name, rc);
 			goto error;
 		}
+		/* MS_CHANGE: match 4.14 idle_ctrl workaround for SW43408A */
+		if (panel->cmd_config.mdp_idle_ctrl_en)
+			panel->host_config.block_dma_within_frame = true;
 	}
 
 	panel->poms_align_vsync = utils->read_bool(utils->data,

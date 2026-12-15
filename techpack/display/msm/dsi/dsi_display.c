@@ -8,6 +8,7 @@
 #include <linux/of.h>
 #include <linux/of_gpio.h>
 #include <linux/err.h>
+#include <soc/qcom/socinfo.h>
 
 #if defined(CONFIG_MACH_XIAOMI)
 #include <drm/drm_notifier.h>
@@ -41,12 +42,39 @@
 
 #define SEC_PANEL_NAME_MAX_LEN  256
 
+/* MS_CHANGE: Surface Duo panel revision suffix selection */
+#define MAX_PLATFORM_TYPES 13
+#define BEST_PLATFORM_TYPE 0x12
+
+struct display_platform_type {
+	char *name;
+	uint32_t type;
+};
+
+static struct display_platform_type platform_types[MAX_PLATFORM_TYPES] = {
+	{"_ev1_5", 0x06}, /* Ev1 but treated as Ev1.5 */
+	{"_ev1_5", 0x07}, /* Ev1 but treated as Ev1.5 */
+	{"_ev1_5", 0x08}, /* Ev1 but treated as Ev1.5 */
+	{"_ev1_5", 0x09},
+	{"_ev1_5", 0x0a},
+	{"_ev2", 0x0b},
+	{"_ev2", 0x0c},
+	{"_ev2", 0x0d},
+	{"_ev2", 0x0e},
+	{"_ev2", 0x0f},
+	{"_dv", 0x10},
+	{"_dv", 0x11},
+	{"_dv", 0x12},
+};
+
 u8 dbgfs_tx_cmd_buf[SZ_4K];
 static char dsi_display_primary[MAX_CMDLINE_PARAM_LEN];
 static char dsi_display_secondary[MAX_CMDLINE_PARAM_LEN];
 static struct dsi_display_boot_param boot_displays[MAX_DSI_ACTIVE_DISPLAY] = {
-	{.boot_param = dsi_display_primary},
-	{.boot_param = dsi_display_secondary},
+	/* MS_CHANGE start */
+	{.boot_param = "dsi_lg_v2_amoled_dsc_cmd_c3_display:"},
+	{.boot_param = "dsi_lg_v2_amoled_dsc_cmd_r2_display:"},
+	/* MS_CHANGE end */
 };
 
 static const struct of_device_id dsi_display_dt_match[] = {
@@ -2689,6 +2717,10 @@ static int dsi_display_parse_boot_display_selection(void)
 	char *pos = NULL;
 	char disp_buf[MAX_CMDLINE_PARAM_LEN] = {'\0'};
 	int i, j;
+	/* MS_CHANGE start */
+	uint32_t platform_subtype = 0;
+	int platform_index;
+	/* MS_CHANGE end */
 
 	for (i = 0; i < MAX_DSI_ACTIVE_DISPLAY; i++) {
 		strlcpy(disp_buf, boot_displays[i].boot_param,
@@ -2704,6 +2736,30 @@ static int dsi_display_parse_boot_display_selection(void)
 
 		for (j = 0; (disp_buf + j) < pos; j++)
 			boot_displays[i].name[j] = *(disp_buf + j);
+
+		/* MS_CHANGE start: append hardware platform subtype panel suffix */
+		platform_subtype = socinfo_get_platform_subtype();
+		if (platform_subtype < 0x06 ||
+		    platform_subtype > BEST_PLATFORM_TYPE)
+			platform_subtype = BEST_PLATFORM_TYPE;
+
+		for (platform_index = 0;
+		     platform_index < MAX_PLATFORM_TYPES; platform_index++) {
+			if (platform_subtype ==
+			    platform_types[platform_index].type) {
+				const char *suffix =
+					platform_types[platform_index].name;
+				int slen = strlen(suffix);
+
+				if (j + slen < MAX_CMDLINE_PARAM_LEN) {
+					memcpy(&boot_displays[i].name[j],
+					       suffix, slen);
+					j += slen;
+				}
+				break;
+			}
+		}
+		/* MS_CHANGE end */
 
 		boot_displays[i].name[j] = '\0';
 

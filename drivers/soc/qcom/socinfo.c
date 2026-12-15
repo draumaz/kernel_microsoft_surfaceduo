@@ -300,7 +300,7 @@ static uint32_t socinfo_get_accessory_chip(void)
 }
 
 /* Version 6 */
-static uint32_t socinfo_get_platform_subtype(void)
+uint32_t socinfo_get_platform_subtype(void)
 {
 	return socinfo ?
 		(socinfo_format >= SOCINFO_VERSION(0, 6) ?
