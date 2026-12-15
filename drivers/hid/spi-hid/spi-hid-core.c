@@ -275,6 +275,8 @@ static struct hid_device *spi_hid_disconnect_hid(struct spi_hid *shid)
 	struct hid_device *hid = shid->hid;
 
 	shid->hid = NULL;
+	shid->ready = false;
+	sysfs_notify(&shid->spi->dev.kobj, NULL, "ready");
 
 	return hid;
 }
@@ -708,6 +710,14 @@ static int spi_hid_create_device(struct spi_hid *shid)
 	strlcpy(hid->phys, dev_name(&shid->spi->dev), sizeof(hid->phys));
 
 	shid->hid = hid;
+	/*
+	 * The device descriptor has already been fetched at this point, so the
+	 * transport is usable. Mark it ready before hid_add_device() so that
+	 * HID drivers probing during registration (and userspace right after)
+	 * can issue get/set feature reports instead of getting -ENODEV.
+	 */
+	shid->ready = true;
+	sysfs_notify(&dev->kobj, NULL, "ready");
 
 	ret = hid_add_device(hid);
 	if (ret) {
@@ -1195,6 +1205,17 @@ static int spi_hid_ll_open(struct hid_device *hid)
 		dev_err(dev, "%s: failed to deassert reset\n", __func__);
 		goto err2;
 	}
+
+	/*
+	 * The controller needs time to boot after reset before it can answer
+	 * get/set feature reports. Userspace (the touch HAL) starts issuing
+	 * them as soon as open returns, so wait here and only then advertise
+	 * the transport as ready. Without this the first raw_request() fails
+	 * with -ENODEV and touch stays dead until the next screen on/off cycle.
+	 */
+	msleep(200);
+	shid->ready = true;
+	sysfs_notify(&dev->kobj, NULL, "ready");
 
 	dev_err(dev, "%s: %s -> %s\n", __func__,
 			spi_hid_power_mode_string(prev_state),
