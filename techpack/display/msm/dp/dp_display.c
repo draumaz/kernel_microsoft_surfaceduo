@@ -2166,7 +2166,7 @@ static int dp_init_sub_modules(struct dp_display_private *dp)
 	rc = dp->aux->drm_aux_register(dp->aux);
 	if (rc) {
 		DP_ERR("DRM DP AUX register failed\n");
-		goto error_pll;
+		goto error_aux;
 	}
 
 	pll_in.aux = dp->aux;
@@ -2317,8 +2317,9 @@ error_link:
 error_power:
 	dp_pll_put(dp->pll);
 error_pll:
-	dp_aux_put(dp->aux);
+	dp->aux->drm_aux_deregister(dp->aux);
 error_aux:
+	dp_aux_put(dp->aux);
 	dp_catalog_put(dp->catalog);
 error_catalog:
 	dp_parser_put(dp->parser);
