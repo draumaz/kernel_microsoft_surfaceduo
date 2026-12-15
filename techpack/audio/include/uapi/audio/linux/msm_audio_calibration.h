@@ -126,7 +126,14 @@ enum {
 #define TOPOLOGY_SPECIFIC_CHANNEL_INFO
 #define MSM_SPKR_PROT_SPV3
 #define MSM_SPKR_PROT_SPV4
-#define MSM_CMA_MEM_ALLOC
+/* #define MSM_CMA_MEM_ALLOC */
+/*
+ * Keep the calibration UAPI layout identical to the stock 4.14 vendor audio
+ * HAL (audio_cal_basic is 32 bytes, cal_type_basic is 16 bytes).  The 5.4
+ * CMA flag adds a cma_mem field and shifts every cal_info, which makes the
+ * stock HAL's calibration ioctls fail with -EINVAL.  Stock userspace uses
+ * the ION mem_handle path, so the internal cal_block->cma_mem stays false.
+ */
 
 enum {
 	VERSION_0_0,
