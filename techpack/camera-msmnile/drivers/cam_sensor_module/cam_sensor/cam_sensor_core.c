@@ -20,6 +20,13 @@
 #include "cam_common_util.h"
 #include "cam_packet_util.h"
 
+#ifdef KERNEL_VENDOR_EDIT
+static void cam_sensor_fill_data(uint32_t data,
+	struct cam_sensor_fill_req *sensor_req)
+{
+	sensor_req->data_req = data;
+}
+#endif
 
 static void cam_sensor_update_req_mgr(
 	struct cam_sensor_ctrl_t *s_ctrl,
@@ -1104,6 +1111,41 @@ int32_t cam_sensor_driver_cmd(struct cam_sensor_ctrl_t *s_ctrl,
 			rc = -EFAULT;
 		}
 		kfree(i2c_reg_setting);
+	}
+		break;
+#endif
+#ifdef KERNEL_VENDOR_EDIT
+	case CAM_SENSOR_READ_CMD: {
+		struct cam_sensor_fill_req sensorReq = {0};
+		uint32_t regData = 0;
+		uint32_t dataType = 0;
+
+		if (cmd->databytes == 1) {
+			dataType = CAMERA_SENSOR_I2C_TYPE_BYTE;
+		} else if (cmd->databytes == 2) {
+			dataType = CAMERA_SENSOR_I2C_TYPE_WORD;
+		} else if (cmd->databytes == 3) {
+			dataType = CAMERA_SENSOR_I2C_TYPE_3B;
+		} else if (cmd->databytes == 4) {
+			dataType = CAMERA_SENSOR_I2C_TYPE_DWORD;
+		} else {
+			dataType = CAMERA_SENSOR_I2C_TYPE_BYTE;
+		}
+
+		rc = camera_io_dev_read(&s_ctrl->io_master_info, cmd->address,
+			&regData, CAMERA_SENSOR_I2C_TYPE_WORD, dataType);
+		if (rc < 0) {
+			CAM_ERR(CAM_SENSOR, "camera_io_dev_read Fail: %d", rc);
+			goto release_mutex;
+		}
+
+		cam_sensor_fill_data(regData, &sensorReq);
+		if (copy_to_user(u64_to_user_ptr(cmd->handle), &sensorReq,
+			sizeof(struct cam_sensor_fill_req))) {
+			CAM_ERR(CAM_SENSOR, "Failed Copy to User");
+			rc = -EFAULT;
+			goto release_mutex;
+		}
 	}
 		break;
 #endif

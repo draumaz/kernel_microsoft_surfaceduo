@@ -6,10 +6,19 @@
 #include <media/cam_defs.h>
 
 #define CAM_SENSOR_PROBE_CMD   (CAM_COMMON_OPCODE_MAX + 1)
+#ifdef KERNEL_VENDOR_EDIT
+#define CAM_SENSOR_READ_CMD   (CAM_COMMON_OPCODE_MAX + 2)
+#endif
 #define CAM_FLASH_MAX_LED_TRIGGERS 3
 #define MAX_OIS_NAME_SIZE 32
 #define CAM_CSIPHY_SECURE_MODE_ENABLED 1
 #define CAM_IR_LED_SUPPORTED
+
+#ifdef KERNEL_VENDOR_EDIT
+struct cam_sensor_fill_req {
+	__u32	data_req;
+} __attribute__((packed));
+#endif
 /**
  * struct cam_sensor_query_cap - capabilities info for sensor
  *
@@ -370,9 +379,6 @@ struct cam_sensor_acquire_dev {
 	__u32       handle_type;
 	__u32       reserved;
 	__u64       info_handle;
-	/* mi8150 change start*/
-	__u32    operation_mode;
-	/* mi8150 change end*/
 } __attribute__((packed));
 
 /**

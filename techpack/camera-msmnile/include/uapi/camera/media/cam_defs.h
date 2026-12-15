@@ -16,7 +16,13 @@
 #define CAM_RELEASE_DEV                         (CAM_COMMON_OPCODE_BASE + 0x6)
 #define CAM_SD_SHUTDOWN                         (CAM_COMMON_OPCODE_BASE + 0x7)
 #define CAM_FLUSH_REQ                           (CAM_COMMON_OPCODE_BASE + 0x8)
+#define KERNEL_VENDOR_EDIT
+#ifdef KERNEL_VENDOR_EDIT
+#define CAM_READ_DEV                            (CAM_COMMON_OPCODE_BASE + 0x9)
+#define CAM_COMMON_OPCODE_MAX                   (CAM_COMMON_OPCODE_BASE + 0x10)
+#else
 #define CAM_COMMON_OPCODE_MAX                   (CAM_COMMON_OPCODE_BASE + 0x9)
+#endif
 
 #define CAM_COMMON_OPCODE_BASE_v2           0x150
 #define CAM_ACQUIRE_HW                      (CAM_COMMON_OPCODE_BASE_v2 + 0x1)
@@ -85,6 +91,10 @@ struct cam_control {
 	__u32           handle_type;
 	__u32           reserved;
 	__u64           handle;
+#ifdef KERNEL_VENDOR_EDIT
+	__u32           address;
+	__u32           databytes;
+#endif
 };
 
 /* camera IOCTL */
