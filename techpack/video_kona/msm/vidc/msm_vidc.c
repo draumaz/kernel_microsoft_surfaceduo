@@ -938,6 +938,25 @@ int msm_vidc_qbuf(void *instance, struct media_device *mdev,
 		&& b->type == INPUT_MPLANE)
 		b->flags |= V4L2_BUF_FLAG_PERF_MODE;
 
+	/*
+	 * Stock 4.14 VENUS_BUFFER_SIZE() used the interlaced-style layout for
+	 * all NV12_UBWC frames, which produces a larger size than the 5.4
+	 * non-interlace layout for widths above 1920. The old vendor OMX
+	 * stack reports bytesused based on the 4.14 size while passing a
+	 * 5.4-derived plane length, so vb2's __verify_length() rejects the
+	 * buffer with -EINVAL (e.g. 2784x1800: bytesused 7979008, length
+	 * 7798784). The underlying buffer is large enough for the new layout;
+	 * clamp the reported used size to the actual plane length.
+	 */
+	if (b->length && b->m.planes) {
+		for (i = 0; i < b->length; i++) {
+			if (b->m.planes[i].length &&
+			    b->m.planes[i].bytesused > b->m.planes[i].length)
+				b->m.planes[i].bytesused =
+					b->m.planes[i].length;
+		}
+	}
+
 	b->flags = msm_vidc_legacy_flags_to_new(b->flags);
 	rc = vb2_qbuf(&q->vb2_bufq, mdev, b);
 	if (rc)
