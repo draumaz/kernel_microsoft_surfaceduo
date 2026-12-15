@@ -969,11 +969,20 @@ static int adc_tm5_register_interrupts(struct adc_tm_chip *chip)
 
 	pdev = to_platform_device(chip->dev);
 
-	irq = platform_get_irq_byname(pdev, "threshold");
+	irq = platform_get_irq_byname_optional(pdev, "threshold");
 	if (irq < 0) {
-		dev_err(&pdev->dev, "failed to get irq %s\n",
-			"threshold");
-		return irq;
+		/*
+		 * Stock 4.14 DTBO overrides the adc_tm nodes with the legacy
+		 * interrupt name "thr-int-en".  Accept it as a fallback so the
+		 * ADC thermal monitor probe completes and thermal zones report
+		 * real temperatures.
+		 */
+		irq = platform_get_irq_byname_optional(pdev, "thr-int-en");
+		if (irq < 0) {
+			dev_err(&pdev->dev, "failed to get irq %s\n",
+				"threshold");
+			return irq;
+		}
 	}
 
 	ret = devm_request_threaded_irq(&pdev->dev, irq, NULL,
