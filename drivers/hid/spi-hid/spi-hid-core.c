@@ -139,40 +139,55 @@ static void spi_hid_read_approval(u32 input_register, u8 *buf)
 	buf[4] = SPI_HID_READ_APPROVAL_CONSTANT;
 }
 
+static void spi_hid_input_complete(void *_shid)
+{
+	struct spi_hid *shid = _shid;
+
+	if (shid->input_rx_target && shid->input_rx_len)
+		memcpy(shid->input_rx_target,
+		       shid->input_rx_buf + SPI_HID_READ_APPROVAL_LEN,
+		       shid->input_rx_len);
+
+	if (shid->input_rx_complete)
+		shid->input_rx_complete(shid);
+}
+
 static int spi_hid_input_async(struct spi_hid *shid, void *buf, u16 length,
 		void (*complete)(void*))
 {
 	int ret;
 
-	shid->input_transfer[0].tx_buf = shid->read_approval;
-	shid->input_transfer[0].len = SPI_HID_READ_APPROVAL_LEN;
-
-	shid->input_transfer[1].rx_buf = buf;
-	shid->input_transfer[1].len = length;
-
 	/*
-	 * Optimization opportunity: we really do not need the input_register
-	 * field in struct spi_hid; we can calculate the read_approval field
-	 * with default input_register value during probe and then re-calculate
-	 * from spi_hid_parse_dev_desc. And then we can get rid of the below
-	 * spi_hid_read_approval call which is run twice per interrupt.
-	 *
-	 * Long term, for spec v1.0, we'll be using the input_register value
-	 * from device tree, not from the device descriptor.
+	 * Surface Duo stock 4.14 driver sends read approval + header/body in
+	 * one full-duplex transfer. The QUP GENI SPI controller does not handle
+	 * the split TX-only + RX-only transfer sequence reliably for this
+	 * device (returns 02 02 02 02 header); mirror 4.14 single-xfer layout.
 	 */
-	spi_hid_read_approval(shid->desc.input_register,
-			shid->read_approval);
-	spi_message_init_with_transfers(&shid->input_message,
-			shid->input_transfer, 2);
+	spi_hid_read_approval(shid->desc.input_register, shid->input_txrx);
+	memset(shid->input_txrx + SPI_HID_READ_APPROVAL_LEN, 0, length);
 
-	shid->input_message.complete = complete;
+	shid->input_rx_target = buf;
+	shid->input_rx_len = length;
+	shid->input_rx_complete = complete;
+
+	memset(&shid->input_transfer[0], 0, sizeof(shid->input_transfer[0]));
+	shid->input_transfer[0].tx_buf = shid->input_txrx;
+	shid->input_transfer[0].rx_buf = shid->input_rx_buf;
+	shid->input_transfer[0].len = SPI_HID_READ_APPROVAL_LEN + length;
+	/* Duo touch controller returns 0x02 header at 25MHz; 1MHz returns valid 0x5a */
+	shid->input_transfer[0].speed_hz = 1000000;
+
+	spi_message_init_with_transfers(&shid->input_message,
+			shid->input_transfer, 1);
+
+	shid->input_message.complete = spi_hid_input_complete;
 	shid->input_message.context = shid;
 
 	trace_spi_hid_input_async(shid,
 			shid->input_transfer[0].tx_buf,
-			shid->input_transfer[0].len,
-			shid->input_transfer[1].rx_buf,
-			shid->input_transfer[1].len, 0);
+			SPI_HID_READ_APPROVAL_LEN,
+			shid->input_transfer[0].rx_buf,
+			length, 0);
 
 	ret = spi_async(shid->spi, &shid->input_message);
 	if (ret) {
@@ -193,6 +208,7 @@ static int spi_hid_output(struct spi_hid *shid, void *buf, u16 length)
 
 	transfer.tx_buf = buf;
 	transfer.len = length;
+	transfer.speed_hz = 1000000;
 
 	spi_message_init_with_transfers(&message, &transfer, 1);
 
@@ -850,7 +866,9 @@ static void spi_hid_input_body_complete(void *_shid)
 				shid->input_message.status);
 		shid->bus_error_count++;
 		shid->bus_last_error = shid->input_message.status;
+		shid->input_transfer_pending = 0;
 		schedule_work(&shid->error_work);
+		schedule_work(&shid->irq_enable_work);
 		goto out;
 	}
 
@@ -872,6 +890,8 @@ static void spi_hid_input_body_complete(void *_shid)
 	if (ret) {
 		dev_err(dev, "failed input callback: %d\n", ret);
 		schedule_work(&shid->error_work);
+		shid->input_transfer_pending = 0;
+		schedule_work(&shid->irq_enable_work);
 		goto out;
 	}
 
@@ -886,6 +906,8 @@ static void spi_hid_input_body_complete(void *_shid)
 				spi_hid_input_header_complete);
 		if (ret)
 			dev_err(dev, "failed to start header --> %d\n", ret);
+	} else {
+		schedule_work(&shid->irq_enable_work);
 	}
 
 out:
@@ -917,7 +939,9 @@ static void spi_hid_input_header_complete(void *_shid)
 				shid->input_message.status);
 		shid->bus_error_count++;
 		shid->bus_last_error = shid->input_message.status;
+		shid->input_transfer_pending = 0;
 		schedule_work(&shid->error_work);
+		schedule_work(&shid->irq_enable_work);
 		goto out;
 	}
 
@@ -939,6 +963,8 @@ static void spi_hid_input_header_complete(void *_shid)
 						false);
 		shid->bus_error_count++;
 		shid->bus_last_error = ret;
+		shid->input_transfer_pending = 0;
+		schedule_work(&shid->irq_enable_work);
 		goto out;
 	}
 
@@ -1070,6 +1096,17 @@ static int spi_hid_set_request(struct spi_hid *shid,
 			shid->desc.output_register, &report);
 }
 
+static void spi_hid_irq_enable_work(struct work_struct *work)
+{
+	struct spi_hid *shid =
+		container_of(work, struct spi_hid, irq_enable_work);
+
+	if (shid->irq_disabled_handler) {
+		shid->irq_disabled_handler = false;
+		enable_irq(shid->spi->irq);
+	}
+}
+
 static irqreturn_t spi_hid_dev_irq(int irq, void *_shid)
 {
 	struct spi_hid *shid = _shid;
@@ -1077,6 +1114,12 @@ static irqreturn_t spi_hid_dev_irq(int irq, void *_shid)
 	int ret = 0;
 
 	spin_lock(&shid->input_lock);
+	if (shid->irq_disabled_handler) {
+		spin_unlock(&shid->input_lock);
+		return IRQ_HANDLED;
+	}
+	shid->irq_disabled_handler = true;
+	disable_irq_nosync(irq);
 	trace_spi_hid_dev_irq(shid, irq);
 
 	shid->interrupt_time_stamps[shid->input_transfer_pending] = ktime_get_ns();
@@ -1086,6 +1129,7 @@ static irqreturn_t spi_hid_dev_irq(int irq, void *_shid)
 	if (ret) {
 		dev_err(dev, "Input transaction failed: %d\n", ret);
 		schedule_work(&shid->error_work);
+		schedule_work(&shid->irq_enable_work);
 	}
 	spin_unlock(&shid->input_lock);
 
@@ -1513,6 +1557,14 @@ static int spi_hid_probe(struct spi_device *spi)
 
 	shid->spi = spi;
 	shid->power_state = SPI_HID_POWER_MODE_ACTIVE;
+	shid->input_txrx = devm_kzalloc(dev,
+			SPI_HID_READ_APPROVAL_LEN + SZ_8K, GFP_KERNEL);
+	shid->input_rx_buf = devm_kzalloc(dev,
+			SPI_HID_READ_APPROVAL_LEN + SZ_8K, GFP_KERNEL);
+	if (!shid->input_txrx || !shid->input_rx_buf) {
+		ret = -ENOMEM;
+		goto err0;
+	}
 	spi_set_drvdata(spi, shid);
 
 	ret = sysfs_create_files(&dev->kobj, spi_hid_attributes);
@@ -1595,6 +1647,38 @@ static int spi_hid_probe(struct spi_device *spi)
 	INIT_WORK(&shid->create_device_work, spi_hid_create_device_work);
 	INIT_WORK(&shid->refresh_device_work, spi_hid_refresh_device_work);
 	INIT_WORK(&shid->error_work, spi_hid_error_work);
+	INIT_WORK(&shid->irq_enable_work, spi_hid_irq_enable_work);
+
+	/* Match stock 4.14 power/reset sequencing before enabling IRQ */
+	ret = spi_hid_power_up(shid);
+	if (ret) {
+		dev_err(dev, "%s: could not power up\n", __func__);
+		goto err1;
+	}
+
+	ret = pinctrl_select_state(shid->pinctrl, shid->pinctrl_sleep);
+	if (ret) {
+		dev_err(dev, "%s: failed to select sleep\n", __func__);
+		goto err1;
+	}
+	msleep(5);
+
+	ret = pinctrl_select_state(shid->pinctrl, shid->pinctrl_reset);
+	if (ret) {
+		dev_err(dev, "%s: failed to assert reset\n", __func__);
+		goto err1;
+	}
+	msleep(2);
+
+	ret = pinctrl_select_state(shid->pinctrl, shid->pinctrl_active);
+	if (ret) {
+		dev_err(dev, "%s: failed to deassert reset\n", __func__);
+		goto err1;
+	}
+
+	/* Let touch controller boot after reset; cap bus to 1MHz for now */
+	msleep(200);
+	spi->max_speed_hz = 1000000;
 
 	irqflags = irq_get_trigger_type(spi->irq) | IRQF_ONESHOT;
 	ret = request_irq(spi->irq, spi_hid_dev_irq, irqflags,
@@ -1603,24 +1687,6 @@ static int spi_hid_probe(struct spi_device *spi)
 		goto err1;
 	else
 		shid->irq_enabled = true;
-
-	ret = spi_hid_assert_reset(shid);
-	if (ret) {
-		dev_err(dev, "%s: failed to assert reset\n", __func__);
-		goto err1;
-	}
-
-	ret = spi_hid_power_up(shid);
-	if (ret) {
-		dev_err(dev, "%s: could not power up\n", __func__);
-		goto err1;
-	}
-
-	ret = spi_hid_deassert_reset(shid);
-	if (ret) {
-		dev_err(dev, "%s: failed to deassert reset\n", __func__);
-		goto err1;
-	}
 
 	dev_err(dev, "%s: d3 -> %s\n", __func__,
 			spi_hid_power_mode_string(shid->power_state));

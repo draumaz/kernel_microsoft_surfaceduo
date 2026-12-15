@@ -292,14 +292,14 @@ static int get_spi_clk_cfg(u32 speed_hz, struct spi_geni_master *mas,
 	dev_dbg(mas->dev, "%s: req %u resultant %lu sclk %lu, idx %d, div %d\n",
 		__func__, speed_hz, res_freq, sclk_freq, *clk_idx, *clk_div);
 
-	spi_geni_clk_conf(mas, *clk_div, *clk_idx);
-
 	ret = clk_set_rate(rsc->se_clk, sclk_freq);
 	if (ret) {
 		dev_err(mas->dev, "%s: clk_set_rate failed %d\n",
 							__func__, ret);
 		return ret;
 	}
+	/* Match 4.14 ordering: program GENI divider after parent rate set */
+	spi_geni_clk_conf(mas, *clk_div, *clk_idx);
 	return 0;
 }
 

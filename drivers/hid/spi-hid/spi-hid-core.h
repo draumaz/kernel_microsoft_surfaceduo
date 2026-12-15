@@ -244,12 +244,20 @@ struct spi_hid {
 	struct work_struct create_device_work;
 	struct work_struct refresh_device_work;
 	struct work_struct error_work;
+	struct work_struct irq_enable_work;
+	bool irq_disabled_handler;
 
 	struct mutex lock;
 	struct mutex power_lock;
 	struct completion output_done;
 
 	__u8 read_approval[SPI_HID_READ_APPROVAL_LEN];
+	/* Combined read-approval + response buffers for single full-duplex SPI xfer */
+	u8 *input_txrx;
+	u8 *input_rx_buf;
+	void *input_rx_target;
+	u16 input_rx_len;
+	void (*input_rx_complete)(void *);
 
 	u32 report_descriptor_crc32;
 
