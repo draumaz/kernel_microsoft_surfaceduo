@@ -63,6 +63,8 @@ static void spi_hid_parse_dev_desc(struct spi_hid_device_desc_raw *raw,
 	desc->report_descriptor_register =
 		le16_to_cpu(raw->wReportDescRegister);
 	desc->input_register = le16_to_cpu(raw->wInputRegister);
+	if (!desc->input_register)
+		desc->input_register = SPI_HID_DEFAULT_INPUT_REGISTER;
 	desc->max_input_length = le16_to_cpu(raw->wMaxInputLength);
 	desc->output_register = le16_to_cpu(raw->wOutputRegister);
 	desc->max_output_length = le16_to_cpu(raw->wMaxOutputLength);
@@ -174,8 +176,6 @@ static int spi_hid_input_async(struct spi_hid *shid, void *buf, u16 length,
 	shid->input_transfer[0].tx_buf = shid->input_txrx;
 	shid->input_transfer[0].rx_buf = shid->input_rx_buf;
 	shid->input_transfer[0].len = SPI_HID_READ_APPROVAL_LEN + length;
-	/* Duo touch controller returns 0x02 header at 25MHz; 1MHz returns valid 0x5a */
-	shid->input_transfer[0].speed_hz = 1000000;
 
 	spi_message_init_with_transfers(&shid->input_message,
 			shid->input_transfer, 1);
@@ -208,7 +208,6 @@ static int spi_hid_output(struct spi_hid *shid, void *buf, u16 length)
 
 	transfer.tx_buf = buf;
 	transfer.len = length;
-	transfer.speed_hz = 1000000;
 
 	spi_message_init_with_transfers(&message, &transfer, 1);
 
@@ -1676,9 +1675,8 @@ static int spi_hid_probe(struct spi_device *spi)
 		goto err1;
 	}
 
-	/* Let touch controller boot after reset; cap bus to 1MHz for now */
+	/* Let touch controller boot after reset */
 	msleep(200);
-	spi->max_speed_hz = 1000000;
 
 	irqflags = irq_get_trigger_type(spi->irq) | IRQF_ONESHOT;
 	ret = request_irq(spi->irq, spi_hid_dev_irq, irqflags,
