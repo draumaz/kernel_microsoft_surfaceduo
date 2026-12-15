@@ -1023,6 +1023,28 @@ static int pmic_gpio_probe(struct platform_device *pdev)
 	state->usid = parent_spmi_dev->usid;
 	state->pid_base = reg >> 8;
 
+	/*
+	 * of_platform_populate() eagerly maps this node's DT "interrupts"
+	 * (one per GPIO) in the parent SPMI PMIC arbiter domain.  We do not
+	 * use those resources; the GPIO irqchip allocates parent interrupts
+	 * dynamically instead.  Leaving the pre-mapped virqs behind makes
+	 * irq_domain_insert_irq() fail to publish the hierarchical mapping
+	 * for the same hwirq (radix_tree_insert returns -EEXIST), so the
+	 * chained PMIC arbiter handler resolves the GPIO IRQ to the unused
+	 * DT mapping and never delivers it.  Dispose them before the GPIO
+	 * irqchip is used.
+	 */
+	for (i = 0; i < pdev->num_resources; i++) {
+		struct resource *r = &pdev->resource[i];
+
+		if (!(r->flags & IORESOURCE_IRQ))
+			continue;
+		if (r->start)
+			irq_dispose_mapping(r->start);
+		r->start = r->end = 0;
+		r->flags &= ~IORESOURCE_IRQ;
+	}
+
 	pindesc = devm_kcalloc(dev, npins, sizeof(*pindesc), GFP_KERNEL);
 	if (!pindesc)
 		return -ENOMEM;
