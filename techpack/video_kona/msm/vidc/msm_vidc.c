@@ -124,11 +124,308 @@ int msm_vidc_enum_fmt(void *instance, struct v4l2_fmtdesc *f)
 }
 EXPORT_SYMBOL(msm_vidc_enum_fmt);
 
+/*
+ * Compatibility with stock 4.14 vendor media/OMX userspace.
+ *
+ * The 4.14 vidc UAPI assigned different IDs to a number of vendor controls
+ * than the 5.4 Kona driver (and moved others to standard V4L2_CID_* IDs).
+ * The stock userspace still sends the 4.14 control IDs, so translate them
+ * here before touching the v4l2 ctrl handler. Controls that have no 5.4
+ * equivalent (stream output mode, P-frame count, etc.) are accepted as
+ * no-ops or answered with a synthetic integer range.
+ */
+#define VIDC_LEGACY_CTRL(n) (V4L2_CID_MPEG_MSM_VIDC_BASE + (n))
+
+static bool msm_vidc_is_legacy_ctrl(u32 id)
+{
+	return id >= V4L2_CID_MPEG_MSM_VIDC_BASE &&
+		id <= V4L2_CID_MPEG_MSM_VIDC_BASE + 0xff;
+}
+
+static int msm_vidc_legacy_rate_to_mode(int val)
+{
+	switch (val) {
+	case 0: return V4L2_MPEG_VIDEO_BITRATE_MODE_RC_OFF;
+	case 1:
+	case 2: return V4L2_MPEG_VIDEO_BITRATE_MODE_VBR;
+	case 3: return V4L2_MPEG_VIDEO_BITRATE_MODE_CBR_VFR;
+	case 4: return V4L2_MPEG_VIDEO_BITRATE_MODE_CBR;
+	case 5: return V4L2_MPEG_VIDEO_BITRATE_MODE_MBR;
+	case 6: return V4L2_MPEG_VIDEO_BITRATE_MODE_MBR_VFR;
+	case 7: return V4L2_MPEG_VIDEO_BITRATE_MODE_CQ;
+	default: return V4L2_MPEG_VIDEO_BITRATE_MODE_RC_OFF;
+	}
+}
+
+static int msm_vidc_mode_to_legacy_rate(int mode)
+{
+	switch (mode) {
+	case V4L2_MPEG_VIDEO_BITRATE_MODE_RC_OFF: return 0;
+	case V4L2_MPEG_VIDEO_BITRATE_MODE_VBR: return 1;
+	case V4L2_MPEG_VIDEO_BITRATE_MODE_CBR_VFR: return 3;
+	case V4L2_MPEG_VIDEO_BITRATE_MODE_CBR: return 4;
+	case V4L2_MPEG_VIDEO_BITRATE_MODE_MBR: return 5;
+	case V4L2_MPEG_VIDEO_BITRATE_MODE_MBR_VFR: return 6;
+	case V4L2_MPEG_VIDEO_BITRATE_MODE_CQ: return 7;
+	default: return 0;
+	}
+}
+
+static int msm_vidc_legacy_vp9_to_std(int val)
+{
+	switch (val) {
+	case 2: return V4L2_MPEG_VIDEO_VP9_PROFILE_2;
+	case 0:
+	case 1:
+	default: return V4L2_MPEG_VIDEO_VP9_PROFILE_0;
+	}
+}
+
+static int msm_vidc_std_vp9_to_legacy(int val)
+{
+	return val == V4L2_MPEG_VIDEO_VP9_PROFILE_2 ? 2 : 1;
+}
+
+static u32 msm_vidc_legacy_map_ctrl(u32 id)
+{
+	switch (id) {
+	case VIDC_LEGACY_CTRL(4): return V4L2_CID_MPEG_VIDC_VIDEO_FRAME_RATE;
+	case VIDC_LEGACY_CTRL(5): return V4L2_CID_MPEG_VIDEO_GOP_SIZE;
+	case VIDC_LEGACY_CTRL(7): return V4L2_CID_MPEG_VIDEO_B_FRAMES;
+	case VIDC_LEGACY_CTRL(8): return V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME;
+	case VIDC_LEGACY_CTRL(40): return V4L2_CID_MPEG_VIDEO_HEVC_PROFILE;
+	default: return id;
+	}
+}
+
+static bool msm_vidc_legacy_query_special(u32 id, struct v4l2_queryctrl *q)
+{
+	switch (id) {
+	case VIDC_LEGACY_CTRL(1):
+	case VIDC_LEGACY_CTRL(12):
+	case VIDC_LEGACY_CTRL(21):
+	case VIDC_LEGACY_CTRL(22):
+		q->minimum = 0;
+		q->maximum = 1;
+		q->default_value = 0;
+		q->step = 1;
+		q->flags = 0;
+		return true;
+	case VIDC_LEGACY_CTRL(6):
+		q->minimum = 0;
+		q->maximum = INT_MAX;
+		q->default_value = 0;
+		q->step = 1;
+		q->flags = 0;
+		return true;
+	case VIDC_LEGACY_CTRL(9):
+		q->minimum = 0;
+		q->maximum = 7;
+		q->default_value = 0;
+		q->step = 1;
+		q->flags = 0;
+		return true;
+	case VIDC_LEGACY_CTRL(10):
+		q->minimum = 0;
+		q->maximum = 3;
+		q->default_value = 0;
+		q->step = 1;
+		q->flags = 0;
+		return true;
+	case VIDC_LEGACY_CTRL(11):
+		q->minimum = 0;
+		q->maximum = 2;
+		q->default_value = 0;
+		q->step = 1;
+		q->flags = 0;
+		return true;
+	case VIDC_LEGACY_CTRL(41):
+		q->minimum = 0;
+		q->maximum = 26;
+		q->default_value = 26;
+		q->step = 1;
+		q->flags = ~0U;
+		return true;
+	case VIDC_LEGACY_CTRL(52):
+	case VIDC_LEGACY_CTRL(54):
+		q->minimum = 0;
+		q->maximum = 1;
+		q->default_value = id == VIDC_LEGACY_CTRL(54) ? 1 : 0;
+		q->step = 1;
+		q->flags = 0;
+		return true;
+	case VIDC_LEGACY_CTRL(57):
+	case VIDC_LEGACY_CTRL(58):
+		q->minimum = 0;
+		q->maximum = INT_MAX;
+		q->default_value = 0;
+		q->step = 1;
+		q->flags = 0;
+		return true;
+	case VIDC_LEGACY_CTRL(66):
+		q->minimum = 0;
+		q->maximum = 2;
+		q->default_value = 1;
+		q->step = 0;
+		q->flags = 0x7;
+		return true;
+	default:
+		return false;
+	}
+}
+
+static void msm_vidc_query_synthetic(struct v4l2_queryctrl *q)
+{
+	q->minimum = 0;
+	q->maximum = INT_MAX;
+	q->default_value = 0;
+	q->step = 1;
+	q->flags = 0;
+}
+
+static int msm_vidc_get_ctrl_raw(struct msm_vidc_inst *inst, u32 id, int *val)
+{
+	struct v4l2_ctrl *ctrl = v4l2_ctrl_find(&inst->ctrl_handler, id);
+	int rc;
+
+	if (!ctrl)
+		return -EINVAL;
+	rc = try_get_ctrl_for_instance(inst, ctrl);
+	if (!rc)
+		*val = ctrl->val;
+	return rc;
+}
+
+static int msm_vidc_compat_s_ctrl(struct msm_vidc_inst *inst,
+	struct v4l2_control *control)
+{
+	struct v4l2_control c;
+	int rc;
+
+	if (!inst || !control)
+		return -EINVAL;
+
+	c.id = control->id;
+	c.value = control->value;
+	switch (control->id) {
+	case VIDC_LEGACY_CTRL(1):
+	case VIDC_LEGACY_CTRL(6):
+	case VIDC_LEGACY_CTRL(11):
+	case VIDC_LEGACY_CTRL(12):
+	case VIDC_LEGACY_CTRL(21):
+	case VIDC_LEGACY_CTRL(22):
+	case VIDC_LEGACY_CTRL(54):
+	case VIDC_LEGACY_CTRL(57):
+	case VIDC_LEGACY_CTRL(58):
+	case VIDC_LEGACY_CTRL(108):
+		return 0;
+	case VIDC_LEGACY_CTRL(4):
+		c.id = V4L2_CID_MPEG_VIDC_VIDEO_FRAME_RATE;
+		break;
+	case VIDC_LEGACY_CTRL(5):
+		c.id = V4L2_CID_MPEG_VIDEO_GOP_SIZE;
+		break;
+	case VIDC_LEGACY_CTRL(7):
+		c.id = V4L2_CID_MPEG_VIDEO_B_FRAMES;
+		break;
+	case VIDC_LEGACY_CTRL(8):
+		c.id = V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME;
+		c.value = 1;
+		break;
+	case VIDC_LEGACY_CTRL(9):
+		c.id = V4L2_CID_MPEG_VIDEO_BITRATE_MODE;
+		c.value = msm_vidc_legacy_rate_to_mode(control->value);
+		break;
+	case VIDC_LEGACY_CTRL(10):
+		c.id = V4L2_CID_ROTATE;
+		c.value = control->value * 90;
+		break;
+	case VIDC_LEGACY_CTRL(40):
+		c.id = V4L2_CID_MPEG_VIDEO_HEVC_PROFILE;
+		break;
+	case VIDC_LEGACY_CTRL(41):
+		c.id = V4L2_CID_MPEG_VIDEO_HEVC_LEVEL;
+		c.value = control->value / 2;
+		rc = msm_comm_s_ctrl(inst, &c);
+		if (rc)
+			return rc;
+		c.id = V4L2_CID_MPEG_VIDEO_HEVC_TIER;
+		c.value = control->value & 1;
+		return msm_comm_s_ctrl(inst, &c);
+	case VIDC_LEGACY_CTRL(66):
+		c.id = V4L2_CID_MPEG_VIDEO_VP9_PROFILE;
+		c.value = msm_vidc_legacy_vp9_to_std(control->value);
+		break;
+	default:
+		if (msm_vidc_is_legacy_ctrl(control->id) &&
+			!v4l2_ctrl_find(&inst->ctrl_handler, control->id))
+			return 0;
+		break;
+	}
+
+	return msm_comm_s_ctrl(inst, &c);
+}
+
+static int msm_vidc_compat_g_ctrl(struct msm_vidc_inst *inst,
+	struct v4l2_control *control)
+{
+	int v = 0, lvl = 0, tier = 0, rc;
+	u32 mapped;
+
+	if (!inst || !control)
+		return -EINVAL;
+
+	switch (control->id) {
+	case VIDC_LEGACY_CTRL(9):
+		rc = msm_vidc_get_ctrl_raw(inst,
+			V4L2_CID_MPEG_VIDEO_BITRATE_MODE, &v);
+		if (!rc)
+			control->value = msm_vidc_mode_to_legacy_rate(v);
+		return rc;
+	case VIDC_LEGACY_CTRL(10):
+		rc = msm_vidc_get_ctrl_raw(inst, V4L2_CID_ROTATE, &v);
+		if (!rc)
+			control->value = v / 90;
+		return rc;
+	case VIDC_LEGACY_CTRL(41):
+		rc = msm_vidc_get_ctrl_raw(inst,
+			V4L2_CID_MPEG_VIDEO_HEVC_LEVEL, &lvl);
+		if (rc)
+			return rc;
+		rc = msm_vidc_get_ctrl_raw(inst,
+			V4L2_CID_MPEG_VIDEO_HEVC_TIER, &tier);
+		if (rc)
+			return rc;
+		control->value = lvl * 2 + tier;
+		return 0;
+	case VIDC_LEGACY_CTRL(66):
+		rc = msm_vidc_get_ctrl_raw(inst,
+			V4L2_CID_MPEG_VIDEO_VP9_PROFILE, &v);
+		if (!rc)
+			control->value = msm_vidc_std_vp9_to_legacy(v);
+		return rc;
+	default:
+		mapped = msm_vidc_legacy_map_ctrl(control->id);
+		rc = msm_vidc_get_ctrl_raw(inst, mapped, &v);
+		if (!rc) {
+			control->value = v;
+			return 0;
+		}
+		if (msm_vidc_is_legacy_ctrl(control->id) &&
+			!v4l2_ctrl_find(&inst->ctrl_handler, mapped)) {
+			control->value = 0;
+			return 0;
+		}
+		return rc;
+	}
+}
+
 int msm_vidc_query_ctrl(void *instance, struct v4l2_queryctrl *q_ctrl)
 {
 	int rc = 0;
 	struct msm_vidc_inst *inst = instance;
 	struct v4l2_ctrl *ctrl;
+	u32 id;
 
 	if (!inst || !q_ctrl) {
 		d_vpr_e("%s: invalid params %pK %pK\n",
@@ -136,8 +433,16 @@ int msm_vidc_query_ctrl(void *instance, struct v4l2_queryctrl *q_ctrl)
 		return -EINVAL;
 	}
 
-	ctrl = v4l2_ctrl_find(&inst->ctrl_handler, q_ctrl->id);
+	if (msm_vidc_legacy_query_special(q_ctrl->id, q_ctrl))
+		return 0;
+
+	id = msm_vidc_legacy_map_ctrl(q_ctrl->id);
+	ctrl = v4l2_ctrl_find(&inst->ctrl_handler, id);
 	if (!ctrl) {
+		if (msm_vidc_is_legacy_ctrl(q_ctrl->id)) {
+			msm_vidc_query_synthetic(q_ctrl);
+			return 0;
+		}
 		s_vpr_e(inst->sid, "%s: get_ctrl failed for id %d\n",
 			__func__, q_ctrl->id);
 		return -EINVAL;
@@ -146,7 +451,7 @@ int msm_vidc_query_ctrl(void *instance, struct v4l2_queryctrl *q_ctrl)
 	q_ctrl->maximum = ctrl->maximum;
 	q_ctrl->default_value = ctrl->default_value;
 	/* remove tier info for HEVC level */
-	if (q_ctrl->id == V4L2_CID_MPEG_VIDEO_HEVC_LEVEL) {
+	if (id == V4L2_CID_MPEG_VIDEO_HEVC_LEVEL) {
 		q_ctrl->minimum &= ~(0xF << 28);
 		q_ctrl->maximum &= ~(0xF << 28);
 	}
@@ -169,6 +474,7 @@ int msm_vidc_query_menu(void *instance, struct v4l2_querymenu *qmenu)
 	int rc = 0;
 	struct msm_vidc_inst *inst = instance;
 	struct v4l2_ctrl *ctrl;
+	u32 id;
 
 	if (!inst || !qmenu) {
 		d_vpr_e("%s: invalid params %pK %pK\n",
@@ -176,7 +482,8 @@ int msm_vidc_query_menu(void *instance, struct v4l2_querymenu *qmenu)
 		return -EINVAL;
 	}
 
-	ctrl = v4l2_ctrl_find(&inst->ctrl_handler, qmenu->id);
+	id = msm_vidc_legacy_map_ctrl(qmenu->id);
+	ctrl = v4l2_ctrl_find(&inst->ctrl_handler, id);
 	if (!ctrl) {
 		s_vpr_e(inst->sid, "%s: get_ctrl failed for id %d\n",
 			__func__, qmenu->id);
@@ -255,27 +562,18 @@ int msm_vidc_s_ctrl(void *instance, struct v4l2_control *control)
 	if (!inst || !control)
 		return -EINVAL;
 
-	return msm_comm_s_ctrl(instance, control);
+	return msm_vidc_compat_s_ctrl(inst, control);
 }
 EXPORT_SYMBOL(msm_vidc_s_ctrl);
 
 int msm_vidc_g_ctrl(void *instance, struct v4l2_control *control)
 {
 	struct msm_vidc_inst *inst = instance;
-	struct v4l2_ctrl *ctrl = NULL;
-	int rc = 0;
 
 	if (!inst || !control)
 		return -EINVAL;
 
-	ctrl = v4l2_ctrl_find(&inst->ctrl_handler, control->id);
-	if (ctrl) {
-		rc = try_get_ctrl_for_instance(inst, ctrl);
-		if (!rc)
-			control->value = ctrl->val;
-	}
-
-	return rc;
+	return msm_vidc_compat_g_ctrl(inst, control);
 }
 EXPORT_SYMBOL(msm_vidc_g_ctrl);
 
@@ -308,7 +606,7 @@ int msm_vidc_s_ext_ctrl(void *instance, struct v4l2_ext_controls *control)
 	for (i = 0; i < control->count; i++) {
 		ctrl.id = control->controls[i].id;
 		ctrl.value = control->controls[i].value;
-		rc = msm_comm_s_ctrl(inst, &ctrl);
+		rc = msm_vidc_compat_s_ctrl(inst, &ctrl);
 		if (rc) {
 			s_vpr_e(inst->sid,
 				"%s: failed to set ctrl %#x value %d rc %d\n",
