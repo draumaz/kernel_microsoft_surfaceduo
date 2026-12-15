@@ -20,6 +20,7 @@
 #include "msm_vidc_clocks.h"
 #include "msm_vidc_buffer_calculations.h"
 #include <linux/dma-buf.h>
+#include <linux/math64.h>
 
 #define MAX_EVENTS 30
 
@@ -277,6 +278,93 @@ int msm_vidc_g_ctrl(void *instance, struct v4l2_control *control)
 	return rc;
 }
 EXPORT_SYMBOL(msm_vidc_g_ctrl);
+
+int msm_vidc_g_ext_ctrl(void *instance, struct v4l2_ext_controls *control)
+{
+	struct msm_vidc_inst *inst = instance;
+
+	if (!inst || !control)
+		return -EINVAL;
+
+	/*
+	 * Compatibility with stock 4.14 userspace: the vendor Codec2 HAL
+	 * uses VIDIOC_G_EXT_CTRLS with V4L2_CID_MIN_BUFFERS_FOR_* as a
+	 * capability probe and only checks the ioctl return value (the 4.14
+	 * driver likewise returned success without filling the controls).
+	 */
+	return 0;
+}
+EXPORT_SYMBOL(msm_vidc_g_ext_ctrl);
+
+int msm_vidc_s_ext_ctrl(void *instance, struct v4l2_ext_controls *control)
+{
+	struct msm_vidc_inst *inst = instance;
+	struct v4l2_control ctrl;
+	int i, rc = 0;
+
+	if (!inst || !control)
+		return -EINVAL;
+
+	for (i = 0; i < control->count; i++) {
+		ctrl.id = control->controls[i].id;
+		ctrl.value = control->controls[i].value;
+		rc = msm_comm_s_ctrl(inst, &ctrl);
+		if (rc) {
+			s_vpr_e(inst->sid,
+				"%s: failed to set ctrl %#x value %d rc %d\n",
+				__func__, ctrl.id, ctrl.value, rc);
+			break;
+		}
+	}
+
+	return rc;
+}
+EXPORT_SYMBOL(msm_vidc_s_ext_ctrl);
+
+int msm_vidc_comm_s_parm(void *instance, struct v4l2_streamparm *a)
+{
+	struct msm_vidc_inst *inst = instance;
+	struct v4l2_control ctrl;
+	u64 us_per_frame = 0;
+	int fps;
+
+	if (!inst || !a)
+		return -EINVAL;
+
+	if (a->parm.output.timeperframe.denominator) {
+		switch (a->type) {
+		case V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE:
+		case V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE:
+			us_per_frame = div_u64(
+				(u64)a->parm.output.timeperframe.numerator *
+				1000000ULL,
+				a->parm.output.timeperframe.denominator);
+			break;
+		default:
+			s_vpr_e(inst->sid, "%s: unknown buffer type %d\n",
+				__func__, a->type);
+			break;
+		}
+	}
+
+	if (!us_per_frame) {
+		s_vpr_e(inst->sid, "%s: time between frames is 0\n",
+			__func__);
+		return -EINVAL;
+	}
+
+	fps = us_per_frame > 1000000ULL ? 0 : 1000000UL / (u32)us_per_frame;
+	if (fps % 15 == 14 || fps % 24 == 23)
+		fps++;
+	else if ((fps > 1) && (fps % 24 == 1 || fps % 15 == 1))
+		fps--;
+
+	ctrl.id = V4L2_CID_MPEG_VIDC_VIDEO_FRAME_RATE;
+	ctrl.value = fps << 16;
+
+	return msm_comm_s_ctrl(inst, &ctrl);
+}
+EXPORT_SYMBOL(msm_vidc_comm_s_parm);
 
 int msm_vidc_reqbufs(void *instance, struct v4l2_requestbuffers *b)
 {

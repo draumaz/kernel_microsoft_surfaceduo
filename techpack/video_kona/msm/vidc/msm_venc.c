@@ -50,6 +50,7 @@ static const char *const mpeg_video_rate_control[] = {
 	"VBR CFR",
 	"CBR CFR",
 	"MBR CFR",
+	"RC OFF",
 	"CBR VFR",
 	"MBR VFR",
 	"CQ",
@@ -204,6 +205,7 @@ static struct msm_vidc_ctrl msm_venc_ctrls[] = {
 		(1 << V4L2_MPEG_VIDEO_BITRATE_MODE_VBR) |
 		(1 << V4L2_MPEG_VIDEO_BITRATE_MODE_CBR) |
 		(1 << V4L2_MPEG_VIDEO_BITRATE_MODE_MBR) |
+		(1 << V4L2_MPEG_VIDEO_BITRATE_MODE_RC_OFF) |
 		(1 << V4L2_MPEG_VIDEO_BITRATE_MODE_CBR_VFR) |
 		(1 << V4L2_MPEG_VIDEO_BITRATE_MODE_MBR_VFR) |
 		(1 << V4L2_MPEG_VIDEO_BITRATE_MODE_CQ)
@@ -1532,7 +1534,10 @@ static int msm_venc_resolve_rate_control(struct msm_vidc_inst *inst,
 		s_vpr_e(inst->sid, "CQ supported only for HEVC\n");
 		return -EINVAL;
 	}
-	inst->rc_type = ctrl->val;
+	if (ctrl->val == V4L2_MPEG_VIDEO_BITRATE_MODE_RC_OFF)
+		inst->rc_type = RATE_CONTROL_OFF;
+	else
+		inst->rc_type = ctrl->val;
 	return 0;
 }
 

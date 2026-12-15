@@ -77,10 +77,16 @@
 /* Vendor events end */
 
 /* missing v4l2 entries start */
+/*
+ * Keep these values ABI-compatible with the stock 4.14 vendor media HAL
+ * (which sends the 4.14 enum values over VIDIOC_S_CTRL): VBR=0, CBR=1,
+ * MBR=2, RC_OFF=3, CBR_VFR=4, MBR_VFR=5, CQ=6.
+ */
 enum v4l2_mpeg_vidc_video_bitrate_mode {
-	V4L2_MPEG_VIDEO_BITRATE_MODE_CBR_VFR =
+	V4L2_MPEG_VIDEO_BITRATE_MODE_MBR =
 		V4L2_MPEG_VIDEO_BITRATE_MODE_CBR + 1,
-	V4L2_MPEG_VIDEO_BITRATE_MODE_MBR,
+	V4L2_MPEG_VIDEO_BITRATE_MODE_RC_OFF,
+	V4L2_MPEG_VIDEO_BITRATE_MODE_CBR_VFR,
 	V4L2_MPEG_VIDEO_BITRATE_MODE_MBR_VFR,
 	V4L2_MPEG_VIDEO_BITRATE_MODE_CQ,
 };
