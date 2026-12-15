@@ -738,6 +738,89 @@ static bool valid_v4l2_buffer(struct v4l2_buffer *b,
 		f->fmt.pix_mp.num_planes == b->length;
 }
 
+/*
+ * Compatibility with stock 4.14 vendor OMX/Codec2 userspace: the vendor
+ * private V4L2 buffer flag bit positions moved in 5.4, and some old bits
+ * collide with new/standard bits. Translate them at the userspace boundary;
+ * internal driver state always uses the 5.4 definitions.
+ */
+#define MSM_VIDC_OLD_BUF_END_OF_SUBFRAME	0x00000080U
+#define MSM_VIDC_OLD_BUF_MBAFF			0x00000200U
+#define MSM_VIDC_OLD_BUF_CODECCONFIG		0x00020000U
+#define MSM_VIDC_OLD_BUF_EOSEQ			0x00040000U
+#define MSM_VIDC_OLD_BUF_TIMESTAMP_INVALID	0x00080000U
+#define MSM_VIDC_OLD_BUF_DECODEONLY		0x00200000U
+#define MSM_VIDC_OLD_BUF_DATA_CORRUPT		0x00400000U
+#define MSM_VIDC_OLD_BUF_DROP_FRAME		0x00800000U
+#define MSM_VIDC_OLD_BUF_INPUT_UNSUPPORTED	0x01000000U
+#define MSM_VIDC_OLD_BUF_EOS			0x02000000U
+#define MSM_VIDC_OLD_BUF_READONLY		0x04000000U
+#define MSM_VIDC_OLD_BUF_START_CODE		0x08000000U
+#define MSM_VIDC_OLD_BUF_YUV_CLAMP		0x10000000U
+#define MSM_VIDC_OLD_BUF_PERF_MODE		0x20000000U
+#define MSM_VIDC_OLD_BUF_DEFER			0x40000000U
+#define MSM_VIDC_OLD_BUF_IDRFRAME		0x80000000U
+
+#define MSM_VIDC_OLD_BUF_VENDOR_MASK ( \
+	MSM_VIDC_OLD_BUF_END_OF_SUBFRAME | MSM_VIDC_OLD_BUF_MBAFF | \
+	MSM_VIDC_OLD_BUF_CODECCONFIG | MSM_VIDC_OLD_BUF_EOSEQ | \
+	MSM_VIDC_OLD_BUF_TIMESTAMP_INVALID | MSM_VIDC_OLD_BUF_DECODEONLY | \
+	MSM_VIDC_OLD_BUF_DATA_CORRUPT | MSM_VIDC_OLD_BUF_DROP_FRAME | \
+	MSM_VIDC_OLD_BUF_INPUT_UNSUPPORTED | MSM_VIDC_OLD_BUF_EOS | \
+	MSM_VIDC_OLD_BUF_READONLY | MSM_VIDC_OLD_BUF_START_CODE | \
+	MSM_VIDC_OLD_BUF_YUV_CLAMP | MSM_VIDC_OLD_BUF_PERF_MODE | \
+	MSM_VIDC_OLD_BUF_DEFER | MSM_VIDC_OLD_BUF_IDRFRAME)
+
+#define MSM_VIDC_NEW_BUF_VENDOR_MASK ( \
+	V4L2_BUF_FLAG_CODECCONFIG | V4L2_BUF_FLAG_END_OF_SUBFRAME | \
+	V4L2_BUF_FLAG_DATA_CORRUPT | V4L2_BUF_INPUT_UNSUPPORTED | \
+	V4L2_BUF_FLAG_EOS | V4L2_BUF_FLAG_READONLY | \
+	V4L2_BUF_FLAG_PERF_MODE | V4L2_BUF_FLAG_CVPMETADATA_SKIP)
+
+static u32 msm_vidc_legacy_flags_to_new(u32 flags)
+{
+	u32 out = flags & ~MSM_VIDC_OLD_BUF_VENDOR_MASK;
+
+	if (flags & MSM_VIDC_OLD_BUF_END_OF_SUBFRAME)
+		out |= V4L2_BUF_FLAG_END_OF_SUBFRAME;
+	if (flags & MSM_VIDC_OLD_BUF_CODECCONFIG)
+		out |= V4L2_BUF_FLAG_CODECCONFIG;
+	if (flags & MSM_VIDC_OLD_BUF_DATA_CORRUPT)
+		out |= V4L2_BUF_FLAG_DATA_CORRUPT;
+	if (flags & MSM_VIDC_OLD_BUF_INPUT_UNSUPPORTED)
+		out |= V4L2_BUF_INPUT_UNSUPPORTED;
+	if (flags & MSM_VIDC_OLD_BUF_EOS)
+		out |= V4L2_BUF_FLAG_EOS;
+	if (flags & MSM_VIDC_OLD_BUF_READONLY)
+		out |= V4L2_BUF_FLAG_READONLY;
+	if (flags & MSM_VIDC_OLD_BUF_PERF_MODE)
+		out |= V4L2_BUF_FLAG_PERF_MODE;
+
+	return out;
+}
+
+static u32 msm_vidc_new_flags_to_legacy(u32 flags)
+{
+	u32 out = flags & ~MSM_VIDC_NEW_BUF_VENDOR_MASK;
+
+	if (flags & V4L2_BUF_FLAG_CODECCONFIG)
+		out |= MSM_VIDC_OLD_BUF_CODECCONFIG;
+	if (flags & V4L2_BUF_FLAG_END_OF_SUBFRAME)
+		out |= MSM_VIDC_OLD_BUF_END_OF_SUBFRAME;
+	if (flags & V4L2_BUF_FLAG_DATA_CORRUPT)
+		out |= MSM_VIDC_OLD_BUF_DATA_CORRUPT;
+	if (flags & V4L2_BUF_INPUT_UNSUPPORTED)
+		out |= MSM_VIDC_OLD_BUF_INPUT_UNSUPPORTED;
+	if (flags & V4L2_BUF_FLAG_EOS)
+		out |= MSM_VIDC_OLD_BUF_EOS;
+	if (flags & V4L2_BUF_FLAG_READONLY)
+		out |= MSM_VIDC_OLD_BUF_READONLY;
+	if (flags & V4L2_BUF_FLAG_PERF_MODE)
+		out |= MSM_VIDC_OLD_BUF_PERF_MODE;
+
+	return out;
+}
+
 int msm_vidc_release_buffer(void *instance, int type, unsigned int index)
 {
 	int rc = 0;
@@ -855,6 +938,7 @@ int msm_vidc_qbuf(void *instance, struct media_device *mdev,
 		&& b->type == INPUT_MPLANE)
 		b->flags |= V4L2_BUF_FLAG_PERF_MODE;
 
+	b->flags = msm_vidc_legacy_flags_to_new(b->flags);
 	rc = vb2_qbuf(&q->vb2_bufq, mdev, b);
 	if (rc)
 		s_vpr_e(inst->sid, "Failed to qbuf, %d\n", rc);
@@ -894,6 +978,7 @@ int msm_vidc_dqbuf(void *instance, struct v4l2_buffer *b)
 		s_vpr_e(inst->sid, "Failed to dqbuf, %d\n", rc);
 		return rc;
 	}
+	b->flags = msm_vidc_new_flags_to_legacy(b->flags);
 
 	for (i = 0; i < b->length; i++) {
 		b->m.planes[i].reserved[MSM_VIDC_BUFFER_FD] =
