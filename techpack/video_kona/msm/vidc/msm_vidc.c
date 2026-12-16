@@ -213,7 +213,7 @@ static u32 msm_vidc_legacy_map_ctrl(u32 id)
 {
 	switch (id) {
 	case VIDC_LEGACY_CTRL(4): return V4L2_CID_MPEG_VIDC_VIDEO_FRAME_RATE;
-	case VIDC_LEGACY_CTRL(5): return V4L2_CID_MPEG_VIDEO_GOP_SIZE;
+	case VIDC_LEGACY_CTRL(6): return V4L2_CID_MPEG_VIDEO_GOP_SIZE;
 	case VIDC_LEGACY_CTRL(7): return V4L2_CID_MPEG_VIDEO_B_FRAMES;
 	case VIDC_LEGACY_CTRL(8): return V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME;
 	case VIDC_LEGACY_CTRL(40): return V4L2_CID_MPEG_VIDEO_HEVC_PROFILE;
@@ -234,10 +234,17 @@ static bool msm_vidc_legacy_query_special(u32 id, struct v4l2_queryctrl *q)
 		q->step = 1;
 		q->flags = 0;
 		return true;
+	case VIDC_LEGACY_CTRL(5):
+		q->minimum = 1;
+		q->maximum = INT_MAX;
+		q->default_value = DEFAULT_FPS;
+		q->step = 1;
+		q->flags = 0;
+		return true;
 	case VIDC_LEGACY_CTRL(6):
 		q->minimum = 0;
 		q->maximum = INT_MAX;
-		q->default_value = 0;
+		q->default_value = 2 * DEFAULT_FPS - 1;
 		q->step = 1;
 		q->flags = 0;
 		return true;
@@ -332,7 +339,7 @@ static int msm_vidc_compat_s_ctrl(struct msm_vidc_inst *inst,
 	c.value = control->value;
 	switch (control->id) {
 	case VIDC_LEGACY_CTRL(1):
-	case VIDC_LEGACY_CTRL(6):
+	case VIDC_LEGACY_CTRL(5):
 	case VIDC_LEGACY_CTRL(11):
 	case VIDC_LEGACY_CTRL(12):
 	case VIDC_LEGACY_CTRL(21):
@@ -345,11 +352,20 @@ static int msm_vidc_compat_s_ctrl(struct msm_vidc_inst *inst,
 	case VIDC_LEGACY_CTRL(4):
 		c.id = V4L2_CID_MPEG_VIDC_VIDEO_FRAME_RATE;
 		break;
-	case VIDC_LEGACY_CTRL(5):
+	case VIDC_LEGACY_CTRL(6):
+		if (inst->session_type != MSM_VIDC_ENCODER)
+			return 0;
 		c.id = V4L2_CID_MPEG_VIDEO_GOP_SIZE;
 		break;
 	case VIDC_LEGACY_CTRL(7):
 		c.id = V4L2_CID_MPEG_VIDEO_B_FRAMES;
+		break;
+	case VIDC_LEGACY_CTRL(52):
+		/* 4.14: 0 = realtime enable, 1 = realtime disable.
+		 * 5.4 control is a boolean: 0 = disable, 1 = enable.
+		 */
+		c.id = V4L2_CID_MPEG_VIDC_VIDEO_PRIORITY;
+		c.value = control->value ? 0 : 1;
 		break;
 	case VIDC_LEGACY_CTRL(8):
 		c.id = V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME;
@@ -432,6 +448,12 @@ static int msm_vidc_compat_g_ctrl(struct msm_vidc_inst *inst,
 			return rc;
 		control->value = lvl * 2 + tier;
 		return 0;
+	case VIDC_LEGACY_CTRL(52):
+		rc = msm_vidc_get_ctrl_raw(inst,
+			V4L2_CID_MPEG_VIDC_VIDEO_PRIORITY, &v);
+		if (!rc)
+			control->value = v ? 0 : 1;
+		return rc;
 	case VIDC_LEGACY_CTRL(66):
 		rc = msm_vidc_get_ctrl_raw(inst,
 			V4L2_CID_MPEG_VIDEO_VP9_PROFILE, &v);
