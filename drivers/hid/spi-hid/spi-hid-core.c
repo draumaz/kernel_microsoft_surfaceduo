@@ -124,7 +124,11 @@ static void spi_hid_output_header(__u8 *buf,
 static void spi_hid_output_body(__u8 *buf,
 		struct spi_hid_output_report *report)
 {
-	u16 content_length = report->content_length;
+	/*
+	 * Per the HID-over-SPI protocol the content_length field includes
+	 * its own 2 bytes and the 1-byte content id.
+	 */
+	u16 content_length = report->content_length + 3;
 
 	buf[0] = report->content_type;
 	buf[1] = (content_length >> 0) & 0xff;
@@ -487,8 +491,7 @@ static int spi_hid_send_output_report(struct spi_hid *shid, u32 output_register,
 	body_length = sizeof(buf->body) + report->content_length;
 	padded_length = round_up(body_length, 4);
 	padding = padded_length - body_length;
-	max_length = round_up(shid->desc.max_output_length + 3
-						+ sizeof(buf->body), 4);
+	max_length = shid->desc.max_output_length + sizeof(buf->body);
 
 	if (padded_length < report->content_length) {
 		dev_err(dev, "Output report padded_length overflow\n");
@@ -505,7 +508,7 @@ static int spi_hid_send_output_report(struct spi_hid *shid, u32 output_register,
 	spi_hid_output_header(buf->header, output_register, padded_length);
 	spi_hid_output_body(buf->body, report);
 
-	if (report->content_length > 3)
+	if (report->content_length)
 		memcpy(&buf->content, report->content, report->content_length);
 
 	memset(&buf->content[report->content_length], 0, padding);
@@ -565,7 +568,7 @@ static int spi_hid_report_descriptor_request(struct spi_hid *shid)
 	struct device *dev = &shid->spi->dev;
 	struct spi_hid_output_report report = {
 		.content_type = SPI_HID_CONTENT_TYPE_COMMAND,
-		.content_length = 3,
+		.content_length = 0,
 		.content_id = 0,
 		.content = NULL,
 	};
@@ -1080,7 +1083,7 @@ static int spi_hid_get_request(struct spi_hid *shid, u8 content_id)
 {
 	struct spi_hid_output_report report = {
 		.content_type = SPI_HID_CONTENT_TYPE_GET_FEATURE,
-		.content_length = 3,
+		.content_length = 0,
 		.content_id = content_id,
 		.content = NULL,
 	};
@@ -1095,7 +1098,7 @@ static int spi_hid_set_request(struct spi_hid *shid,
 {
 	struct spi_hid_output_report report = {
 		.content_type = SPI_HID_CONTENT_TYPE_SET_FEATURE,
-		.content_length = arg_len + 3,
+		.content_length = arg_len,
 		.content_id = content_id,
 		.content = arg_buf,
 	};
@@ -1356,7 +1359,8 @@ static int spi_hid_ll_raw_request(struct hid_device *hid,
 			break;
 		}
 
-		ret = len;
+		/* hidraw HIDIOCSFEATURE expects 0 on success. */
+		ret = 0;
 		break;
 	case HID_REQ_GET_REPORT:
 		ret = spi_hid_get_request(shid, reportnum);
@@ -1388,7 +1392,7 @@ static int spi_hid_ll_output_report(struct hid_device *hid,
 	struct device *dev = &spi->dev;
 	struct spi_hid_output_report report = {
 		.content_type = SPI_HID_CONTENT_TYPE_OUTPUT_REPORT,
-		.content_length = len - 1 + 3,
+		.content_length = len - 1,
 		.content_id = buf[0],
 		.content = &buf[1],
 	};
