@@ -2636,11 +2636,15 @@ static void get_batt_psy_props(struct fg_dev *fg)
 
 	rc = fg_gen4_read_iio_chan(chip, FG_GEN4_CHARGE_DONE, &val);
 	if (rc < 0) {
-		pr_err("Error in getting charge_done, rc=%d\n", rc);
-		return;
+		/*
+		 * Stock 4.14 DTBO overrides the PMIC charger io-channel-names
+		 * and drops the FG charge_done channel; keep polling the other
+		 * battery properties without logging an error every time.
+		 */
+		fg->charge_done = 0;
+	} else {
+		fg->charge_done = val;
 	}
-
-	fg->charge_done = val;
 	rc = power_supply_get_property(fg->batt_psy, POWER_SUPPLY_PROP_HEALTH,
 		&prop);
 	if (rc < 0) {
@@ -2653,7 +2657,7 @@ static void get_batt_psy_props(struct fg_dev *fg)
 	if (!chip->recharge_soc_thr) {
 		rc = fg_gen4_read_iio_chan(chip, FG_GEN4_RECHARGE_SOC, &val);
 		if (rc < 0) {
-			pr_err("Error in getting recharge SOC, rc=%d\n", rc);
+			/* Same stock DTBO override drops recharge_soc; not fatal. */
 			return;
 		}
 
