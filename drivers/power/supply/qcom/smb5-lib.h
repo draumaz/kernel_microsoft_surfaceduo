@@ -19,6 +19,7 @@
 #include <linux/qti_power_supply.h>
 #include "storm-watch.h"
 #include "battery.h"
+#include "ms-chg.h"
 #ifdef CONFIG_MACH_XIAOMI_SM8150
 #include "smb5-iio.h"
 #endif
@@ -1098,8 +1099,19 @@ struct smb_charger {
 	int64_t oob_rpp_msg_cnt;
 	int64_t oob_cep_msg_cnt;
 #endif
+
+	/* Surface Duo discrete charging circuit / battery protection */
+	struct delayed_work	MSEChg_Hw_work;
+	struct delayed_work	mse_init_work;
+	bool			mse_init_work_initialized;
+	int			mse_init_retries;
+	bool			mse_work_initialized;
+	bool			mse_initialized;
+	bool			mse_in_work;
+	struct MSEHw_Config	MSEHw_Config;
 };
 
+void MSEHwInitSchedule(struct smb_charger *chg);
 int smblib_read(struct smb_charger *chg, u16 addr, u8 *val);
 int smblib_masked_write(struct smb_charger *chg, u16 addr, u8 mask, u8 val);
 int smblib_write(struct smb_charger *chg, u16 addr, u8 val);

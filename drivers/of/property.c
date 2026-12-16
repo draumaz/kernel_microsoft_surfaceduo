@@ -1170,6 +1170,41 @@ static int strcmp_suffix(const char *str, const char *suffix)
  *   on it when done.
  * - NULL if no phandle found at index
  */
+/*
+ * Check whether the first phandle in a property actually points to a
+ * provider exposing the expected cells property. Some vendor DT properties
+ * (e.g. qcom,num-gpios / ms,num-gpio / qcom,hph-en*-gpio) end in "-gpio(s)"
+ * for historical reasons but are not GPIO provider specifiers; avoid noisy
+ * "could not get #gpio-cells" errors from of_parse_phandle_with_args().
+ */
+static bool of_supplier_phandle_has_cells(struct device_node *np,
+					  const char *prop_name,
+					  const char *cells_name)
+{
+	const __be32 *list;
+	struct device_node *provider;
+	u32 phandle, count;
+	int size;
+	bool ok = true;
+
+	if (!cells_name || strcmp(cells_name, "#gpio-cells"))
+		return true;
+
+	list = of_get_property(np, prop_name, &size);
+	if (!list || size < sizeof(u32))
+		return false;
+	phandle = be32_to_cpup(list);
+	if (!phandle)
+		return false;
+	provider = of_find_node_by_phandle(phandle);
+	if (!provider)
+		return false;
+	if (of_property_read_u32(provider, cells_name, &count))
+		ok = false;
+	of_node_put(provider);
+	return ok;
+}
+
 static struct device_node *parse_suffix_prop_cells(struct device_node *np,
 					    const char *prop_name, int index,
 					    const char *suffix,
@@ -1178,6 +1213,9 @@ static struct device_node *parse_suffix_prop_cells(struct device_node *np,
 	struct of_phandle_args sup_args;
 
 	if (strcmp_suffix(prop_name, suffix))
+		return NULL;
+
+	if (!of_supplier_phandle_has_cells(np, prop_name, cells_name))
 		return NULL;
 
 	if (of_parse_phandle_with_args(np, prop_name, cells_name, index,

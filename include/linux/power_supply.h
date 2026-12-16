@@ -192,6 +192,10 @@ enum power_supply_property {
 	POWER_SUPPLY_PROP_TX_ADAPTER,
 	POWER_SUPPLY_PROP_SIGNAL_STRENGTH,
 	POWER_SUPPLY_PROP_REVERSE_CHG_MODE,
+	/* Surface Duo external fuel-gauge / battery-protection properties */
+	POWER_SUPPLY_PROP_SOH,
+	POWER_SUPPLY_PROP_PROTECTOR_STATUS,
+	POWER_SUPPLY_PROP_PROTECTOR_STATE,
 };
 
 enum power_supply_type {

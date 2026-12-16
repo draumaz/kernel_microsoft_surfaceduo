@@ -26,7 +26,7 @@ uint16_t get_sproduct_id(void)
         goto get_pid_error_info_exit;
 
     product_id = readw_relaxed(&XblHlosHob->ProductId);
-    pr_err("%s: Surface Product Id :%d \n", __func__, product_id);
+    pr_debug("%s: Surface Product Id :%d \n", __func__, product_id);
 
 get_pid_error_info_exit:
     return product_id;
@@ -45,7 +45,7 @@ bool get_manuf_mode(void)
         goto get_manuf_mode_exit;
     }
     IsManufMode = readb_relaxed(&XblHlosHob->IsCustomerMode);
-    pr_err("%s: get_manuf_mode:%d \n", __func__, IsManufMode);
+    pr_debug("%s: get_manuf_mode:%d \n", __func__, IsManufMode);
 get_manuf_mode_exit:
     return (IsManufMode == MCFG_MODE);
 }
@@ -61,7 +61,7 @@ uint16_t get_ocp_error_info(void)
         goto get_ocp_error_info_exit;
 
     ocp_error_location = readw_relaxed(&XblHlosHob->OCPErrorLocation);
-    pr_err("%s: OCP Error Info :%d \n", __func__, ocp_error_location);
+    pr_debug("%s: OCP Error Info :%d \n", __func__, ocp_error_location);
 
 get_ocp_error_info_exit:
     return ocp_error_location;
@@ -80,7 +80,7 @@ int get_act_mode(void)
         goto act_mode_exit;
     }
     act_mode = readb_relaxed(&XblHlosHob->IsActMode);
-    pr_err("%s: get_act_mode:%d \n", __func__, act_mode);
+    pr_debug("%s: get_act_mode:%d \n", __func__, act_mode);
 act_mode_exit:
     return act_mode;
 }
@@ -98,7 +98,7 @@ int get_pmic_reset_reason(void)
         goto get_pmic_reset_reason_exit;
     }
     pmic_reset_reason = readb_relaxed(&XblHlosHob->PmicResetReason);
-    pr_err("%s: get_pmic_reset_reason:%d \n", __func__, pmic_reset_reason);
+    pr_debug("%s: get_pmic_reset_reason:%d \n", __func__, pmic_reset_reason);
 get_pmic_reset_reason_exit:
     return pmic_reset_reason;
 }
@@ -116,7 +116,7 @@ bool get_rafla_mode(void)
         goto get_rafla_mode_exit;
     }
     rafla_mode = readb_relaxed(&XblHlosHob->IsRaflaMode);
-    pr_err("%s: get_rafla_mode:%d \n", __func__, rafla_mode);
+    pr_debug("%s: get_rafla_mode:%d \n", __func__, rafla_mode);
 get_rafla_mode_exit:
     return rafla_mode;
 }
@@ -134,7 +134,7 @@ uint8_t get_display_rdid_tdm_version(void)
         goto get_rdid_exit;
     }
     rdid_tdm_version = readb_relaxed(&XblHlosHob->DisplayRDID[DISPLAY_TDM_VERSION_INDEX]);
-    pr_err("%s: get_display_rdid_tdm_version:0x%x \n", __func__, rdid_tdm_version);
+    pr_debug("%s: get_display_rdid_tdm_version:0x%x \n", __func__, rdid_tdm_version);
 get_rdid_exit:
     return rdid_tdm_version;
 }
@@ -212,7 +212,7 @@ int xbl_hlos_hob_init(void)
     int rc = 0;
     struct device_node *np;
      if(XblHlosHob != NULL){
-          pr_err("%s: Init already called\n", __func__);
+          pr_debug("%s: Init already called\n", __func__);
           goto xbl_hlos_hob_init_exit;
      }
 
@@ -231,7 +231,7 @@ int xbl_hlos_hob_init(void)
         rc = -ENODEV;
         goto xbl_hlos_hob_init_exit;
     }
-    pr_err("%s: xbl_hlos_hob_init:%d \n", __func__, rc);
+    pr_debug("%s: xbl_hlos_hob_init:%d \n", __func__, rc);
 xbl_hlos_hob_init_exit:
     return rc;
 }
@@ -239,8 +239,10 @@ EXPORT_SYMBOL(xbl_hlos_hob_init);
 
 int xbl_hlos_hob_deinit(void)
 {
-    if(XblHlosHob)
+    if(XblHlosHob) {
         iounmap(XblHlosHob);
+        XblHlosHob = NULL;
+    }
     return 0;
 }
 EXPORT_SYMBOL(xbl_hlos_hob_deinit);

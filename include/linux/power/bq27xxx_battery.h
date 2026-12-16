@@ -2,6 +2,21 @@
 #ifndef __LINUX_BQ27X00_BATTERY_H__
 #define __LINUX_BQ27X00_BATTERY_H__
 
+/* Surface Duo bq27742 Manufacturer Info Block A sizes */
+#define MFG_NAME_SIZE		0x3 /* 3 bytes allotted for manufacturer name */
+#define DEVICE_NAME_SIZE	0x8
+#define CHEM_SIZE		0x4
+
+#pragma pack(push, 1)
+typedef struct BQ27742_MANUF_INFO_TYPE {
+	uint16_t batt_manufacture_date;		/* BatteryManufactureDate */
+	uint32_t batt_serial_num;		/* BatterySerialNumber */
+	char batt_manufacture_name[MFG_NAME_SIZE];	/* BatteryManufactureName */
+	char batt_device_name[DEVICE_NAME_SIZE];	/* BatteryDeviceName */
+	char batt_chemistry[CHEM_SIZE];		/* Chemistry */
+} *PBQ27742_MANUF_INFO_TYPE;
+#pragma pack(pop)
+
 enum bq27xxx_chip {
 	BQ27000 = 1, /* bq27000, bq27200 */
 	BQ27010, /* bq27010, bq27210 */
@@ -71,6 +86,7 @@ struct bq27xxx_device_info {
 	struct list_head list;
 	struct mutex lock;
 	u8 *regs;
+	char manuf_name[MFG_NAME_SIZE + 1];
 };
 
 void bq27xxx_battery_update(struct bq27xxx_device_info *di);

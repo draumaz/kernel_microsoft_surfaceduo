@@ -1519,11 +1519,10 @@ static int smblib_get_prop_from_bq(struct smb_charger *chg,
 			*val *= 100;
 		return rc;
 	case SMB5_QG_CURRENT_NOW:
-		rc = smblib_bq_combined_prop(
+		/* bq27xxx now reports the stock MSE convention
+		 * (-ve charging, +ve discharging) */
+		return smblib_bq_combined_prop(
 				POWER_SUPPLY_PROP_CURRENT_NOW, true, val);
-		if (!rc)
-			*val = -*val;
-		return rc;
 	case SMB5_QG_VOLTAGE_NOW:
 		return smblib_bq_combined_prop(
 				POWER_SUPPLY_PROP_VOLTAGE_NOW, false, val);
@@ -3474,10 +3473,15 @@ int smblib_get_batt_current_now(struct smb_charger *chg,
 	int rc;
 
 	rc = smblib_get_prop_from_bms(chg, SMB5_QG_CURRENT_NOW, &val->intval);
-	if (!rc)
+	if (!rc) {
 		val->intval *= (-1);
-	else
+	} else if (rc == -ENODATA || rc == -EPROBE_DEFER) {
+		/* bq27742 gauges may not have probed yet at early boot */
+		smblib_dbg(chg, PR_MISC,
+			"battery gauge not ready for current_now rc=%d\n", rc);
+	} else {
 		smblib_err(chg, "Couldn't get current_now prop rc=%d\n", rc);
+	}
 
 	return rc;
 }
@@ -7200,7 +7204,11 @@ static void smblib_eval_chg_termination(struct smb_charger *chg, u8 batt_status)
 
 	rc = smblib_get_prop_from_bms(chg, SMB5_QG_REAL_CAPACITY, &pval.intval);
 	if (rc < 0) {
-		smblib_err(chg, "Couldn't read SOC value, rc=%d\n", rc);
+		if (rc == -ENODATA || rc == -EPROBE_DEFER)
+			smblib_dbg(chg, PR_MISC,
+				"battery gauge not ready for SOC rc=%d\n", rc);
+		else
+			smblib_err(chg, "Couldn't read SOC value, rc=%d\n", rc);
 		return;
 	}
 

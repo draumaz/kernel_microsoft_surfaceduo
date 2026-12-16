@@ -1222,6 +1222,9 @@ static int smb5_usb_get_prop(struct power_supply *psy,
 		}
 #endif
 		rc = smblib_get_usb_online(chg, val);
+		if (is_client_vote_enabled(chg->usb_icl_votable,
+					   MSE_BATTERYPROTECTION_VOTER))
+			val->intval = 1;
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN:
 		rc = smblib_get_prop_usb_voltage_max_design(chg, val);
@@ -1241,6 +1244,13 @@ static int smb5_usb_get_prop(struct power_supply *psy,
 		rc = smblib_get_prop_usb_current_now(chg, val);
 		break;
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
+		/* reschedule heartbeat on ICL changes; never from inside the
+		 * heartbeat work itself (mod_delayed_work spins on a running
+		 * work item). MSEHwWork reschedules itself at exit. */
+		if (chg->mse_work_initialized && !chg->mse_in_work)
+			mod_delayed_work(system_wq, &chg->MSEChg_Hw_work,
+				msecs_to_jiffies(
+					chg->MSEHw_Config.PsuHeartbeatTimer));
 		rc = smblib_get_prop_input_current_max(chg, val);
 		break;
 	case POWER_SUPPLY_PROP_TYPE:
@@ -1624,6 +1634,9 @@ static int smb5_batt_get_prop(struct power_supply *psy,
 #endif
 	case POWER_SUPPLY_PROP_CAPACITY:
 		rc = smblib_get_prop_batt_capacity(chg, pval);
+		if (!rc)
+			pval->intval = MSEHwGetBatteryCapacity(
+					&chg->MSEHw_Config, pval->intval);
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT:
 		rc = smblib_get_prop_system_temp_level(chg, pval);
@@ -3298,6 +3311,8 @@ static void smb5_create_debugfs(struct smb5 *chip)
 			&__debug_mask);
 	if (IS_ERR_OR_NULL(file))
 		pr_err("Couldn't create debug_mask file rc=%ld\n", (long)file);
+
+	MSEHwDebugfs(chip->dfs_root, &chip->chg.MSEHw_Config);
 }
 
 #else
@@ -3541,6 +3556,7 @@ static int smb5_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	chg = &chip->chg;
+	chg->MSEHw_Config.BatteryProtection.BatteryLevel = -1;
 	chg->iio_chans = chip->iio_chans;
 	chg->iio_chan_list_qg = NULL;
 	chg->dev = &pdev->dev;
@@ -3698,6 +3714,18 @@ static int smb5_probe(struct platform_device *pdev)
 		goto cleanup;
 	}
 
+	rc = MSEHwInit(chg);
+	if (rc < 0) {
+		/* Do not fail the charger probe: keep baseline smb5/USB/charging
+		 * alive and retry MSE init asynchronously once dependencies
+		 * (bq gauges / PMIC GPIOs / etc.) are available. */
+		if (rc == -EPROBE_DEFER)
+			pr_info("MSEHwInit deferred; will retry\n");
+		else
+			pr_err("MSEHwInit failed rc=%d; will retry\n", rc);
+		MSEHwInitSchedule(chg);
+	}
+
 	rc = smb5_post_init(chip);
 	if (rc < 0) {
 		pr_err("Failed in post init rc=%d\n", rc);
@@ -3733,6 +3761,7 @@ static int smb5_probe(struct platform_device *pdev)
 free_irq:
 	smb5_free_interrupts(chg);
 cleanup:
+	MSEHwShutdown(chg);
 	smblib_deinit(chg);
 	platform_set_drvdata(pdev, NULL);
 
@@ -3749,6 +3778,7 @@ static int smb5_remove(struct platform_device *pdev)
 				BC1P2_SRC_DETECT_BIT, BC1P2_SRC_DETECT_BIT);
 
 	smb5_free_interrupts(chg);
+	MSEHwShutdown(chg);
 	smblib_deinit(chg);
 	sysfs_remove_groups(&chg->dev->kobj, smb5_groups);
 	platform_set_drvdata(pdev, NULL);
@@ -3760,6 +3790,8 @@ static void smb5_shutdown(struct platform_device *pdev)
 {
 	struct smb5 *chip = platform_get_drvdata(pdev);
 	struct smb_charger *chg = &chip->chg;
+
+	MSEHwShutdown(chg);
 
 	/* disable all interrupts */
 	smb5_disable_interrupts(chg);

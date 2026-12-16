@@ -115,6 +115,10 @@ enum bq27xxx_reg_index {
 	BQ27XXX_REG_SOC,	/* State-of-Charge */
 	BQ27XXX_REG_DCAP,	/* Design Capacity */
 	BQ27XXX_REG_AP,		/* Average Power */
+	BQ27XXX_REG_PROTECTOR_STATUS,	/* Protector Status */
+	BQ27XXX_REG_PROTECTOR_STATE,	/* Protector State */
+	BQ27XXX_REG_STATE_OF_HEALTH,	/* State Of Health */
+	BQ27XXX_REG_SAFETY_STATUS,	/* Safety Status */
 	BQ27XXX_DM_CTRL,	/* Block Data Control */
 	BQ27XXX_DM_CLASS,	/* Data Class */
 	BQ27XXX_DM_BLOCK,	/* Data Block */
@@ -387,6 +391,10 @@ static u8
 		[BQ27XXX_REG_SOC] = 0x2c,
 		[BQ27XXX_REG_DCAP] = 0x3c,
 		[BQ27XXX_REG_AP] = 0x24,
+		[BQ27XXX_REG_PROTECTOR_STATUS] = 0x6d,
+		[BQ27XXX_REG_PROTECTOR_STATE] = 0x78,
+		[BQ27XXX_REG_STATE_OF_HEALTH] = 0x2e,
+		[BQ27XXX_REG_SAFETY_STATUS] = 0x1a,
 		BQ27XXX_DM_REG_ROWS,
 	},
 #define bq27542_regs bq27541_regs
@@ -629,6 +637,11 @@ static enum power_supply_property bq27541_props[] = {
 	POWER_SUPPLY_PROP_POWER_AVG,
 	POWER_SUPPLY_PROP_HEALTH,
 	POWER_SUPPLY_PROP_MANUFACTURER,
+	POWER_SUPPLY_PROP_CHARGE_COUNTER,
+	POWER_SUPPLY_PROP_VOLTAGE_OCV,
+	POWER_SUPPLY_PROP_PROTECTOR_STATUS,
+	POWER_SUPPLY_PROP_PROTECTOR_STATE,
+	POWER_SUPPLY_PROP_SOH,
 };
 #define bq27542_props bq27541_props
 #define bq27546_props bq27541_props
@@ -1767,6 +1780,192 @@ static int bq27xxx_simple_value(int value,
 	return 0;
 }
 
+/* Surface Duo bq27742 battery protection / telemetry helpers */
+#define BQ27742_MANUF_INFO_BLOCK_A			0x01
+#define BQ27742_MANUF_INFO_BLOCK_B			0x02
+#define BQ27742_MANUF_INFO_BLOCK_B_NUM_HVT_BYTES	0x04
+
+static int bq27xxx_battery_read_state_of_health(struct bq27xxx_device_info *di)
+{
+	int state_of_health;
+
+	state_of_health = bq27xxx_read(di, BQ27XXX_REG_STATE_OF_HEALTH, false);
+	if (state_of_health < 0) {
+		dev_err_ratelimited(di->dev, "error reading state_of_health\n");
+		return state_of_health;
+	}
+	return state_of_health;
+}
+
+static int bq27xxx_battery_read_protector_status(struct bq27xxx_device_info *di)
+{
+	int protector_status;
+
+	protector_status = bq27xxx_read(di, BQ27XXX_REG_PROTECTOR_STATUS, false);
+	if (protector_status < 0) {
+		dev_err_ratelimited(di->dev, "error reading protector_status\n");
+		return protector_status;
+	}
+	return protector_status;
+}
+
+static int bq27xxx_battery_read_protector_state(struct bq27xxx_device_info *di)
+{
+	int protector_state;
+
+	protector_state = bq27xxx_read(di, BQ27XXX_REG_PROTECTOR_STATE, false);
+	if (protector_state < 0) {
+		dev_err_ratelimited(di->dev, "error reading protector_state\n");
+		return protector_state;
+	}
+	return protector_state;
+}
+
+static int bq27xxx_battery_read_safety_status(struct bq27xxx_device_info *di)
+{
+	int safety_status;
+
+	safety_status = bq27xxx_read(di, BQ27XXX_REG_SAFETY_STATUS, false);
+	if (safety_status < 0) {
+		dev_err_ratelimited(di->dev, "error reading BQ27XXX_REG_SAFETY_STATUS\n");
+		return safety_status;
+	}
+	return safety_status;
+}
+
+static u8 bq27xxx_checksum_manufacturer_info_B(u8 *data)
+{
+	u16 sum = 0;
+	int i;
+
+	for (i = 0; i < BQ27XXX_DM_SZ; i++)
+		sum += data[i];
+	sum &= 0xff;
+	return 0xff - sum;
+}
+
+static int bq27xxx_battery_dm_select(struct bq27xxx_device_info *di,
+				     u8 class, u8 block)
+{
+	int ret;
+
+	/* Match the Microsoft 4.14 sequence: manufacturer info blocks are
+	 * addressed through DM_BLOCK only; leave the gauge's data class
+	 * untouched (the gauge is sealed on this platform). */
+	ret = bq27xxx_write(di, BQ27XXX_DM_BLOCK, block, true);
+	return ret;
+}
+
+static int bq27xxx_read_manufacturer_name(struct bq27xxx_device_info *di,
+					  union power_supply_propval *val)
+{
+	int ret;
+	u8 data[BQ27XXX_DM_SZ];
+
+	mutex_lock(&di->lock);
+	ret = bq27xxx_battery_dm_select(di, 0, BQ27742_MANUF_INFO_BLOCK_A);
+	if (ret < 0)
+		goto out;
+	BQ27XXX_MSLEEP(1);
+	ret = bq27xxx_read_block(di, BQ27XXX_DM_DATA, data, BQ27XXX_DM_SZ);
+	if (ret < 0)
+		goto out;
+	ret = bq27xxx_read(di, BQ27XXX_DM_CKSUM, true);
+	if (ret < 0)
+		goto out;
+	if ((u8)ret != bq27xxx_checksum_manufacturer_info_B(data))
+		dev_warn_ratelimited(di->dev,
+			"manufacturer block A checksum mismatch: 0x%02x vs 0x%02x\n",
+			(u8)ret, bq27xxx_checksum_manufacturer_info_B(data));
+	/* MFG_NAME_SIZE bytes from the block plus NUL terminator */
+	memcpy(di->manuf_name, data + offsetof(struct BQ27742_MANUF_INFO_TYPE,
+					       batt_manufacture_name),
+	       MFG_NAME_SIZE);
+	di->manuf_name[MFG_NAME_SIZE] = '\0';
+	val->strval = di->manuf_name;
+	mutex_unlock(&di->lock);
+	return 0;
+out:
+	mutex_unlock(&di->lock);
+	dev_err_ratelimited(di->dev, "bus error reading manufacturer name: %d\n", ret);
+	return ret;
+}
+
+static int bq27xxx_read_hvtcount(struct bq27xxx_device_info *di,
+				 union power_supply_propval *val)
+{
+	int ret, i;
+	u8 data[BQ27XXX_DM_SZ];
+	u32 HvtCount = 0;
+	u32 bytes[BQ27742_MANUF_INFO_BLOCK_B_NUM_HVT_BYTES] = {1, 2, 7, 31};
+
+	mutex_lock(&di->lock);
+	ret = bq27xxx_battery_dm_select(di, 0, BQ27742_MANUF_INFO_BLOCK_B);
+	if (ret < 0)
+		goto out;
+	BQ27XXX_MSLEEP(1);
+	ret = bq27xxx_read_block(di, BQ27XXX_DM_DATA, data, BQ27XXX_DM_SZ);
+	if (ret < 0)
+		goto out;
+	ret = bq27xxx_read(di, BQ27XXX_DM_CKSUM, true);
+	if (ret < 0)
+		goto out;
+	if ((u8)ret != bq27xxx_checksum_manufacturer_info_B(data))
+		dev_warn_ratelimited(di->dev,
+			"manufacturer block B checksum mismatch: 0x%02x vs 0x%02x\n",
+			(u8)ret, bq27xxx_checksum_manufacturer_info_B(data));
+	for (i = 0; i < BQ27742_MANUF_INFO_BLOCK_B_NUM_HVT_BYTES; i++)
+		HvtCount |= data[bytes[i]] << (i * 8);
+	val->intval = HvtCount;
+	mutex_unlock(&di->lock);
+	return 0;
+out:
+	mutex_unlock(&di->lock);
+	dev_err_ratelimited(di->dev, "bus error reading hvtcount: %d\n", ret);
+	return ret;
+}
+
+static int bq27xxx_write_hvtcount(struct bq27xxx_device_info *di,
+				  const union power_supply_propval *val)
+{
+	int ret = 0, i;
+	u8 data[BQ27XXX_DM_SZ];
+	u32 bytes[BQ27742_MANUF_INFO_BLOCK_B_NUM_HVT_BYTES] = {1, 2, 7, 31};
+	u32 HvtCount = (u32)val->intval;
+
+	mutex_lock(&di->lock);
+	ret = bq27xxx_battery_dm_select(di, 0, BQ27742_MANUF_INFO_BLOCK_B);
+	if (ret < 0)
+		goto out;
+	BQ27XXX_MSLEEP(1);
+	ret = bq27xxx_read_block(di, BQ27XXX_DM_DATA, data, BQ27XXX_DM_SZ);
+	if (ret < 0)
+		goto out;
+	ret = bq27xxx_read(di, BQ27XXX_DM_CKSUM, true);
+	if (ret < 0)
+		goto out;
+	if ((u8)ret != bq27xxx_checksum_manufacturer_info_B(data)) {
+		ret = -EINVAL;
+		goto out;
+	}
+	for (i = 0; i < BQ27742_MANUF_INFO_BLOCK_B_NUM_HVT_BYTES; i++)
+		data[bytes[i]] = (HvtCount >> (i * 8)) & 0xFF;
+	ret = bq27xxx_write_block(di, BQ27XXX_DM_DATA, data, BQ27XXX_DM_SZ);
+	if (ret < 0)
+		goto out;
+	ret = bq27xxx_write(di, BQ27XXX_DM_CKSUM,
+			    bq27xxx_checksum_manufacturer_info_B(data), true);
+	if (ret < 0)
+		goto out;
+	BQ27XXX_MSLEEP(100);
+	mutex_unlock(&di->lock);
+	return 0;
+out:
+	mutex_unlock(&di->lock);
+	dev_err_ratelimited(di->dev, "bus error writing hvtcount: %d\n", ret);
+	return ret;
+}
+
 static int bq27xxx_battery_get_property(struct power_supply *psy,
 					enum power_supply_property psp,
 					union power_supply_propval *val)
@@ -1794,6 +1993,8 @@ static int bq27xxx_battery_get_property(struct power_supply *psy,
 		break;
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
 		ret = bq27xxx_battery_current(di, val);
+		if (ret == 0)
+			val->intval = ~val->intval + 1; /* -ve charging, +ve discharging (MSE convention) */
 		break;
 	case POWER_SUPPLY_PROP_CAPACITY:
 		ret = bq27xxx_simple_value(di->cache.capacity, val);
@@ -1846,14 +2047,57 @@ static int bq27xxx_battery_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_HEALTH:
 		ret = bq27xxx_simple_value(di->cache.health, val);
 		break;
+	case POWER_SUPPLY_PROP_PROTECTOR_STATUS:
+		ret = bq27xxx_simple_value(
+			bq27xxx_battery_read_protector_status(di), val);
+		break;
+	case POWER_SUPPLY_PROP_PROTECTOR_STATE:
+		ret = bq27xxx_simple_value(
+			bq27xxx_battery_read_protector_state(di), val);
+		break;
+	case POWER_SUPPLY_PROP_VOLTAGE_OCV:
+		ret = bq27xxx_simple_value(
+			bq27xxx_battery_read_safety_status(di), val);
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
+		ret = bq27xxx_read_hvtcount(di, val);
+		break;
 	case POWER_SUPPLY_PROP_MANUFACTURER:
-		val->strval = BQ27XXX_MANUFACTURER;
+		ret = bq27xxx_read_manufacturer_name(di, val);
+		break;
+	case POWER_SUPPLY_PROP_SOH:
+		ret = bq27xxx_simple_value(
+			bq27xxx_battery_read_state_of_health(di), val);
 		break;
 	default:
 		return -EINVAL;
 	}
 
 	return ret;
+}
+
+static int bq27xxx_battery_set_property(struct power_supply *psy,
+					enum power_supply_property psp,
+					const union power_supply_propval *val)
+{
+	int ret = 0;
+	struct bq27xxx_device_info *di = power_supply_get_drvdata(psy);
+
+	switch (psp) {
+	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
+		ret = bq27xxx_write_hvtcount(di, val);
+		break;
+	default:
+		ret = -EINVAL;
+		break;
+	}
+	return ret;
+}
+
+static int bq27xxx_battery_property_is_writeable(struct power_supply *psy,
+						 enum power_supply_property psp)
+{
+	return psp == POWER_SUPPLY_PROP_CHARGE_COUNTER;
 }
 
 static void bq27xxx_external_power_changed(struct power_supply *psy)
@@ -1889,6 +2133,8 @@ int bq27xxx_battery_setup(struct bq27xxx_device_info *di)
 	psy_desc->properties = bq27xxx_chip_data[di->chip].props;
 	psy_desc->num_properties = bq27xxx_chip_data[di->chip].props_size;
 	psy_desc->get_property = bq27xxx_battery_get_property;
+	psy_desc->set_property = bq27xxx_battery_set_property;
+	psy_desc->property_is_writeable = bq27xxx_battery_property_is_writeable;
 	psy_desc->external_power_changed = bq27xxx_external_power_changed;
 
 	di->bat = power_supply_register_no_ws(di->dev, psy_desc, &psy_cfg);
