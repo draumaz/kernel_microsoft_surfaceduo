@@ -223,6 +223,17 @@ static int vb2_fill_vb2_v4l2_buffer(struct vb2_buffer *vb, struct v4l2_buffer *b
 			break;
 		}
 
+		/*
+		 * Legacy QCOM vidc userspace (stock 4.14 OMX IL / libqcodec2)
+		 * passes a per-buffer offset into a shared extradata slab via
+		 * data_offset on capture planes as well. Mainline only copies
+		 * data_offset for OUTPUT queues, which made the vidc driver
+		 * map every capture buffer's extradata plane at slab offset 0.
+		 */
+		for (plane = 0; plane < vb->num_planes; ++plane)
+			planes[plane].data_offset =
+				b->m.planes[plane].data_offset;
+
 		/* Fill in driver-provided information for OUTPUT types */
 		if (V4L2_TYPE_IS_OUTPUT(b->type)) {
 			/*
