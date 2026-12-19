@@ -8111,6 +8111,10 @@ static void smblib_handle_slow_plugin_timeout(struct smb_charger *chg,
 {
 	smblib_dbg(chg, PR_INTERRUPT, "IRQ: slow-plugin-timeout %s\n",
 		   rising ? "rising" : "falling");
+	if (rising && !chg->pd_active) {
+		pr_info_ratelimited("charger: slow-plugin timeout, re-running APSD\n");
+		smblib_rerun_apsd_if_required(chg);
+	}
 }
 
 static void smblib_handle_sdp_enumeration_done(struct smb_charger *chg,
@@ -8540,6 +8544,27 @@ static void smblib_handle_hvdcp_detect_done(struct smb_charger *chg,
 		   rising ? "rising" : "falling");
 }
 
+static bool smblib_apply_typec_rp_icl(struct smb_charger *chg, int typec_mode)
+{
+	int rp_ua;
+	int old_ua;
+
+	if (chg->pd_active)
+		return false;
+
+	if (!typec_rp_med_high(chg, typec_mode))
+		return false;
+
+	rp_ua = get_rp_based_dcp_current(chg, typec_mode);
+	old_ua = get_client_vote(chg->usb_icl_votable, SW_ICL_MAX_VOTER);
+	vote(chg->usb_icl_votable, SW_ICL_MAX_VOTER, true, rp_ua);
+	if (old_ua != rp_ua)
+		pr_info_ratelimited(
+			"charger: Type-C Rp ICL %d -> %d uA (typec_mode=%d)\n",
+			old_ua, rp_ua, typec_mode);
+	return true;
+}
+
 static void update_sw_icl_max(struct smb_charger *chg, int val)
 {
 #if defined(CONFIG_MACH_XIAOMI_VAYU)
@@ -8571,11 +8596,8 @@ static void update_sw_icl_max(struct smb_charger *chg, int val)
 #if !defined(CONFIG_MACH_XIAOMI_VAYU)
 	/* TypeC rp med or high, use rp value */
 	typec_mode = smblib_get_prop_typec_mode(chg);
-	if (typec_rp_med_high(chg, typec_mode)) {
-		rp_ua = get_rp_based_dcp_current(chg, typec_mode);
-		vote(chg->usb_icl_votable, SW_ICL_MAX_VOTER, true, rp_ua);
+	if (smblib_apply_typec_rp_icl(chg, typec_mode))
 		return;
-	}
 #endif
 
 	/* rp-std or legacy, USB BC 1.2 */
@@ -8633,24 +8655,30 @@ static void update_sw_icl_max(struct smb_charger *chg, int val)
 			vote(chg->usb_icl_votable, USB_PSY_VOTER, false, 0);
 #endif
 		/*
-		 * limit ICL to 100mA, the USB driver will enumerate to check
-		 * if this is a SDP and appropriately set the current
+		 * Limit ICL to 100mA for non-Type-C so the USB driver can
+		 * enumerate and set the current. On Type-C, default USB power
+		 * (500mA) is advertised by Rp and is safe without enumeration;
+		 * keep that floor so a FLOAT/PD-only charger with failed BC1.2
+		 * detection cannot stall at 100mA and net-discharge.
 		 */
 #ifdef CONFIG_MACH_XIAOMI_SM8150
 		if (!chg->recheck_charger)
-#endif
 			vote(chg->usb_icl_votable, SW_ICL_MAX_VOTER, true,
 						SDP_100_MA);
-#ifdef CONFIG_MACH_XIAOMI_SM8150
 		else
 			vote(chg->usb_icl_votable, SW_ICL_MAX_VOTER,
 					true, FLOAT_CHARGER_UA);
+#else
+		vote(chg->usb_icl_votable, SW_ICL_MAX_VOTER, true,
+			chg->connector_type == QTI_POWER_SUPPLY_CONNECTOR_TYPEC ?
+			SDP_CURRENT_UA : SDP_100_MA);
 #endif
 		break;
 	case POWER_SUPPLY_TYPE_UNKNOWN:
 	default:
 		vote(chg->usb_icl_votable, SW_ICL_MAX_VOTER, true,
-					SDP_100_MA);
+			chg->connector_type == QTI_POWER_SUPPLY_CONNECTOR_TYPEC ?
+			SDP_CURRENT_UA : SDP_100_MA);
 		break;
 	}
 }
@@ -9409,7 +9437,8 @@ static void smblib_handle_rp_change(struct smb_charger *chg, int typec_mode)
 	 * pre-existing valid vote or FLOAT is configured for
 	 * SDP current.
 	 */
-	if (apsd->val == QTI_POWER_SUPPLY_TYPE_USB_FLOAT) {
+	if (apsd->val == QTI_POWER_SUPPLY_TYPE_USB_FLOAT &&
+	    !typec_rp_med_high(chg, typec_mode)) {
 		if (get_client_vote(chg->usb_icl_votable, SW_ICL_MAX_VOTER)
 					<= USBIN_100MA
 			|| (chg->float_cfg & FLOAT_OPTIONS_MASK)
@@ -9508,6 +9537,18 @@ irqreturn_t smb5_typec_state_change_irq_handler(int irq, void *data)
 	if (chg->sink_src_mode != UNATTACHED_MODE
 			&& (typec_mode != chg->typec_mode))
 		smblib_handle_rp_change(chg, typec_mode);
+
+	if (chg->typec_mode == typec_mode) {
+		/* Match stock Surface Duo behavior: force charger re-detection
+		 * when a CC IRQ reports an unchanged Type-C mode.
+		 */
+		smblib_rerun_apsd(chg);
+	}
+
+	/* Always apply an explicit Type-C Rp medium/high advertisement so a
+	 * stale FLOAT/SDP result cannot leave the default 100mA vote in place.
+	 */
+	smblib_apply_typec_rp_icl(chg, typec_mode);
 	chg->typec_mode = typec_mode;
 
 	smblib_dbg(chg, PR_INTERRUPT, "IRQ: cc-state-change; Type-C %s detected\n",
@@ -9537,6 +9578,7 @@ irqreturn_t smb5_typec_attach_detach_irq_handler(int irq, void *data)
 	u8 stat;
 	bool attached = false;
 	int rc;
+	int typec_mode;
 
 	/* IRQ not expected to be executed for uUSB, return */
 	if (chg->connector_type == QTI_POWER_SUPPLY_CONNECTOR_MICRO_USB)
@@ -9581,6 +9623,14 @@ irqreturn_t smb5_typec_attach_detach_irq_handler(int irq, void *data)
 			chg->sink_src_mode = SINK_MODE;
 			typec_src_insertion(chg);
 		}
+
+		/* Refresh the Type-C Rp current advertisement now that the
+		 * attach handler has set sink_src_mode, independent of CC IRQ
+		 * ordering and any stale APSD/FLOAT result.
+		 */
+		typec_mode = smblib_get_prop_typec_mode(chg);
+		chg->typec_mode = typec_mode;
+		smblib_apply_typec_rp_icl(chg, typec_mode);
 
 		rc = typec_partner_register(chg);
 		if (rc < 0)

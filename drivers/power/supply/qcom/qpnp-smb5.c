@@ -1190,6 +1190,7 @@ static enum power_supply_property smb5_usb_props[] = {
 	POWER_SUPPLY_PROP_CURRENT_NOW,
 	POWER_SUPPLY_PROP_CURRENT_MAX,
 	POWER_SUPPLY_PROP_TYPE,
+	POWER_SUPPLY_PROP_USB_TYPE,
 #if defined(CONFIG_MACH_XIAOMI_VAYU)
 	POWER_SUPPLY_PROP_QUICK_CHARGE_TYPE,
 #endif
@@ -1255,6 +1256,35 @@ static int smb5_usb_get_prop(struct power_supply *psy,
 		break;
 	case POWER_SUPPLY_PROP_TYPE:
 		val->intval = POWER_SUPPLY_TYPE_USB_PD;
+		break;
+	case POWER_SUPPLY_PROP_USB_TYPE:
+		if (chg->pd_active)
+			val->intval = (chg->pd_active ==
+					QTI_POWER_SUPPLY_PD_PPS_ACTIVE) ?
+				POWER_SUPPLY_USB_TYPE_PD_PPS :
+				POWER_SUPPLY_USB_TYPE_PD;
+		else
+			switch (chg->real_charger_type) {
+			case POWER_SUPPLY_TYPE_USB:
+				val->intval = POWER_SUPPLY_USB_TYPE_SDP;
+				break;
+			case POWER_SUPPLY_TYPE_USB_DCP:
+			case QTI_POWER_SUPPLY_TYPE_USB_HVDCP:
+			case QTI_POWER_SUPPLY_TYPE_USB_HVDCP_3:
+			case QTI_POWER_SUPPLY_TYPE_USB_HVDCP_3P5:
+				val->intval = POWER_SUPPLY_USB_TYPE_DCP;
+				break;
+			case POWER_SUPPLY_TYPE_USB_CDP:
+				val->intval = POWER_SUPPLY_USB_TYPE_CDP;
+				break;
+			case POWER_SUPPLY_TYPE_USB_PD:
+				val->intval = POWER_SUPPLY_USB_TYPE_PD;
+				break;
+			case QTI_POWER_SUPPLY_TYPE_USB_FLOAT:
+			default:
+				val->intval = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+				break;
+			}
 		break;
 	case POWER_SUPPLY_PROP_SCOPE:
 		rc = smblib_get_prop_scope(chg, val);
@@ -1324,9 +1354,20 @@ static int smb5_usb_prop_is_writeable(struct power_supply *psy,
 	return 0;
 }
 
+static enum power_supply_usb_type smb5_usb_types[] = {
+	POWER_SUPPLY_USB_TYPE_UNKNOWN,
+	POWER_SUPPLY_USB_TYPE_SDP,
+	POWER_SUPPLY_USB_TYPE_DCP,
+	POWER_SUPPLY_USB_TYPE_CDP,
+	POWER_SUPPLY_USB_TYPE_PD,
+	POWER_SUPPLY_USB_TYPE_PD_PPS,
+};
+
 static const struct power_supply_desc usb_psy_desc = {
 	.name = "usb",
 	.type = POWER_SUPPLY_TYPE_USB_PD,
+	.usb_types = smb5_usb_types,
+	.num_usb_types = ARRAY_SIZE(smb5_usb_types),
 	.properties = smb5_usb_props,
 	.num_properties = ARRAY_SIZE(smb5_usb_props),
 	.get_property = smb5_usb_get_prop,
