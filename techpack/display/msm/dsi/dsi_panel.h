@@ -278,6 +278,9 @@ struct dsi_panel {
 	bool reset_gpio_always_on;
 	atomic_t esd_recovery_pending;
 
+	struct delayed_work post_unprepare_work;
+	u32 deferred_off_ms;
+
 	bool is_twm_en;
 	bool skip_panel_off;
 	bool panel_initialized;
@@ -400,6 +403,10 @@ int dsi_panel_disable(struct dsi_panel *panel);
 int dsi_panel_unprepare(struct dsi_panel *panel);
 
 int dsi_panel_post_unprepare(struct dsi_panel *panel);
+
+void dsi_panel_flush_deferred_off(struct dsi_panel *panel);
+
+bool dsi_panel_schedule_deferred_off(struct dsi_panel *panel);
 
 int dsi_panel_set_backlight(struct dsi_panel *panel, u32 bl_lvl);
 

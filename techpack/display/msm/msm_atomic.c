@@ -16,6 +16,11 @@
  * this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 #include <drm/drm_panel.h>
+#include <drm/drm_connector.h>
+#include <linux/completion.h>
+#include <linux/kthread.h>
+#include <linux/module.h>
+#include <linux/slab.h>
 
 #include "msm_drv.h"
 #include "msm_gem.h"
@@ -24,6 +29,27 @@
 #include <drm/drm_atomic_uapi.h>
 
 #define MULTIPLE_CONN_DETECTED(x) (x > 1)
+
+static bool duo_parallel_dsi_pre_enable = true;
+module_param_named(duo_parallel_dsi_pre_enable,
+		   duo_parallel_dsi_pre_enable, bool, 0644);
+MODULE_PARM_DESC(duo_parallel_dsi_pre_enable,
+		 "Run multiple DSI bridge pre_enables concurrently");
+
+struct msm_pre_enable_job {
+	struct drm_encoder *encoder;
+	struct task_struct *thread;
+	struct completion done;
+};
+
+static int msm_pre_enable_job_thread(void *data)
+{
+	struct msm_pre_enable_job *job = data;
+
+	drm_bridge_pre_enable(job->encoder->bridge);
+	complete(&job->done);
+	return 0;
+}
 
 struct msm_commit {
 	struct drm_device *dev;
@@ -394,42 +420,166 @@ static void msm_atomic_helper_commit_modeset_enables(struct drm_device *dev,
 
 	}
 
-	for_each_new_connector_in_state(old_state, connector,
-			new_conn_state, i) {
-		const struct drm_encoder_helper_funcs *funcs;
-		struct drm_encoder *encoder;
-		struct drm_connector_state *old_conn_state;
+	/*
+	 * Surface Duo has two independent DSI panels driven by one commit.
+	 * Their bridge pre_enable callbacks spend most of their time in
+	 * per-panel reset/sleep-out/display-on waits.  Run DSI bridge
+	 * pre_enables concurrently, then keep encoder enables and bridge
+	 * enables in the original order.  Non-DSI connectors keep the
+	 * fully sequential path below.
+	 */
+	{
+		int conn_enable_count = 0;
+		bool parallel_pre_enable = true;
+		bool parallel_done = false;
 
-		if (!new_conn_state->best_encoder)
-			continue;
+		for_each_new_connector_in_state(old_state, connector,
+				new_conn_state, i) {
+			struct drm_connector_state *old_conn_state;
 
-		if (!new_conn_state->crtc->state->active ||
-				!drm_atomic_crtc_needs_modeset(
-					new_conn_state->crtc->state))
-			continue;
+			if (!new_conn_state->best_encoder)
+				continue;
 
-		old_conn_state = drm_atomic_get_old_connector_state(
-				old_state, connector);
-		if (_msm_seamless_for_conn(connector, old_conn_state, true))
-			continue;
+			if (!new_conn_state->crtc->state->active ||
+					!drm_atomic_crtc_needs_modeset(
+						new_conn_state->crtc->state))
+				continue;
 
-		encoder = connector->state->best_encoder;
-		funcs = encoder->helper_private;
+			old_conn_state = drm_atomic_get_old_connector_state(
+					old_state, connector);
+			if (_msm_seamless_for_conn(connector,
+					old_conn_state, true))
+				continue;
 
-		DRM_DEBUG_ATOMIC("enabling [ENCODER:%d:%s]\n",
-				 encoder->base.id, encoder->name);
+			conn_enable_count++;
+			if (connector->connector_type !=
+					DRM_MODE_CONNECTOR_DSI)
+				parallel_pre_enable = false;
+		}
 
-		/*
-		 * Each encoder has at most one connector (since we always steal
-		 * it away), so we won't call enable hooks twice.
-		 */
-		drm_bridge_pre_enable(encoder->bridge);
-		++bridge_enable_count;
+		if (conn_enable_count > 1 && parallel_pre_enable &&
+				duo_parallel_dsi_pre_enable) {
+			struct msm_pre_enable_job *jobs;
 
-		if (funcs->enable)
-			funcs->enable(encoder);
-		else
-			funcs->commit(encoder);
+			jobs = kcalloc(conn_enable_count, sizeof(*jobs),
+					GFP_KERNEL);
+			if (jobs) {
+				int n = 0;
+
+				for_each_new_connector_in_state(old_state,
+						connector, new_conn_state, i) {
+					struct drm_connector_state *old_conn_state;
+
+					if (!new_conn_state->best_encoder)
+						continue;
+
+					if (!new_conn_state->crtc->state->active ||
+							!drm_atomic_crtc_needs_modeset(
+								new_conn_state->crtc->state))
+						continue;
+
+					old_conn_state =
+						drm_atomic_get_old_connector_state(
+							old_state, connector);
+					if (_msm_seamless_for_conn(connector,
+							old_conn_state, true))
+						continue;
+
+					jobs[n].encoder =
+						connector->state->best_encoder;
+					init_completion(&jobs[n].done);
+					n++;
+				}
+
+				if (n == conn_enable_count) {
+					for (i = 0; i < n; i++) {
+						jobs[i].thread = kthread_run(
+							msm_pre_enable_job_thread,
+							&jobs[i], "msm_preen%d", i);
+						if (IS_ERR(jobs[i].thread)) {
+							jobs[i].thread = NULL;
+							msm_pre_enable_job_thread(
+								&jobs[i]);
+						}
+					}
+
+					for (i = 0; i < n; i++)
+						wait_for_completion(&jobs[i].done);
+
+					for (i = 0; i < n; i++) {
+						if (jobs[i].thread) {
+							kthread_stop(
+								jobs[i].thread);
+							jobs[i].thread = NULL;
+						}
+					}
+
+					for (i = 0; i < n; i++) {
+						const struct
+						drm_encoder_helper_funcs *funcs;
+						struct drm_encoder *encoder =
+							jobs[i].encoder;
+
+						funcs = encoder->helper_private;
+						DRM_DEBUG_ATOMIC(
+							"enabling [ENCODER:%d:%s]\n",
+							encoder->base.id,
+							encoder->name);
+						if (funcs->enable)
+							funcs->enable(encoder);
+						else
+							funcs->commit(encoder);
+						++bridge_enable_count;
+					}
+					parallel_done = true;
+				}
+				kfree(jobs);
+			}
+		}
+
+		if (!parallel_done) {
+			for_each_new_connector_in_state(old_state, connector,
+					new_conn_state, i) {
+				const struct drm_encoder_helper_funcs *funcs;
+				struct drm_encoder *encoder;
+				struct drm_connector_state *old_conn_state;
+
+				if (!new_conn_state->best_encoder)
+					continue;
+
+				if (!new_conn_state->crtc->state->active ||
+						!drm_atomic_crtc_needs_modeset(
+							new_conn_state->crtc->state))
+					continue;
+
+				old_conn_state =
+					drm_atomic_get_old_connector_state(
+						old_state, connector);
+				if (_msm_seamless_for_conn(connector,
+						old_conn_state, true))
+					continue;
+
+				encoder = connector->state->best_encoder;
+				funcs = encoder->helper_private;
+
+				DRM_DEBUG_ATOMIC(
+					"enabling [ENCODER:%d:%s]\n",
+					encoder->base.id, encoder->name);
+
+				/*
+				 * Each encoder has at most one connector (since
+				 * we always steal it away), so we won't call
+				 * enable hooks twice.
+				 */
+				drm_bridge_pre_enable(encoder->bridge);
+				++bridge_enable_count;
+
+				if (funcs->enable)
+					funcs->enable(encoder);
+				else
+					funcs->commit(encoder);
+			}
+		}
 	}
 
 	if (kms && kms->funcs && kms->funcs->commit) {

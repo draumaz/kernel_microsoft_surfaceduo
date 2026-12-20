@@ -9,6 +9,8 @@
 #include <linux/gpio.h>
 #include <linux/of_gpio.h>
 #include <linux/pwm.h>
+#include <linux/module.h>
+#include <linux/workqueue.h>
 #include <video/mipi_display.h>
 
 #include "dsi_panel.h"
@@ -48,6 +50,33 @@
 #if defined(CONFIG_MACH_XIAOMI_VAYU) || defined(CONFIG_MACH_XIAOMI_NABU)
 static struct dsi_panel *g_panel;
 #endif
+
+/*
+ * On the Surface Duo DV panels the final DSI_CMD_SET_OFF command is
+ * Sleep In (0x10) with a 120 ms post_wait.  The panel only needs its
+ * rails held during that sleep-in interval; the host/DSI cleanup can
+ * complete immediately and the final power-off can run from a delayed
+ * work item.  This keeps the panel-off commit from stalling the next
+ * frame/composition on the other panel (e.g. SDM RightPowerOff during
+ * wake).  Can be disabled with msm_drm.duo_defer_panel_off=0.
+ */
+static bool duo_defer_panel_off = true;
+module_param_named(duo_defer_panel_off, duo_defer_panel_off, bool, 0644);
+MODULE_PARM_DESC(duo_defer_panel_off,
+		 "Defer Duo DV panel post-unprepare during sleep-in wait");
+
+static void dsi_panel_post_unprepare_work(struct work_struct *work);
+
+static bool dsi_panel_should_defer_off(struct dsi_panel *panel)
+{
+	if (!duo_defer_panel_off || !panel || !panel->name)
+		return false;
+
+	/* "dsi panel lg v2 amoled cmd C3 dv" / "... R2 dv" */
+	return strstr(panel->name, "lg v2 amoled") &&
+	       strstr(panel->name, "cmd") &&
+	       strstr(panel->name, "dv");
+}
 
 static void dsi_dce_prepare_pps_header(char *buf, u32 pps_delay_ms)
 {
@@ -472,8 +501,9 @@ static int dsi_panel_power_off(struct dsi_panel *panel)
 
 	return rc;
 }
-static int dsi_panel_tx_cmd_set(struct dsi_panel *panel,
-				enum dsi_cmd_set_type type)
+static int dsi_panel_tx_cmd_set_internal(struct dsi_panel *panel,
+				enum dsi_cmd_set_type type,
+				u32 *deferred_last_wait_ms)
 {
 	int rc = 0, i = 0;
 	ssize_t len;
@@ -485,6 +515,9 @@ static int dsi_panel_tx_cmd_set(struct dsi_panel *panel,
 
 	if (!panel || !panel->cur_mode)
 		return -EINVAL;
+
+	if (deferred_last_wait_ms)
+		*deferred_last_wait_ms = 0;
 
 	mode = panel->cur_mode;
 
@@ -515,13 +548,30 @@ static int dsi_panel_tx_cmd_set(struct dsi_panel *panel,
 			DSI_ERR("failed to set cmds(%d), rc=%d\n", type, rc);
 			goto error;
 		}
-		if (cmds->post_wait_ms)
-			usleep_range(cmds->post_wait_ms*1000,
+		if (cmds->post_wait_ms) {
+			if (deferred_last_wait_ms && i == count - 1) {
+				/*
+				 * Caller holds the panel rails through the
+				 * sleep-in interval; finish the post_wait from
+				 * a delayed work item instead of blocking the
+				 * commit here.
+				 */
+				*deferred_last_wait_ms = cmds->post_wait_ms;
+			} else {
+				usleep_range(cmds->post_wait_ms*1000,
 					((cmds->post_wait_ms*1000)+10));
+			}
+		}
 		cmds++;
 	}
 error:
 	return rc;
+}
+
+static int dsi_panel_tx_cmd_set(struct dsi_panel *panel,
+				enum dsi_cmd_set_type type)
+{
+	return dsi_panel_tx_cmd_set_internal(panel, type, NULL);
 }
 
 static int dsi_panel_pinctrl_deinit(struct dsi_panel *panel)
@@ -3853,6 +3903,10 @@ struct dsi_panel *dsi_panel_get(struct device *parent,
 	if (!panel)
 		return ERR_PTR(-ENOMEM);
 
+	INIT_DELAYED_WORK(&panel->post_unprepare_work,
+			  dsi_panel_post_unprepare_work);
+	panel->deferred_off_ms = 0;
+
 	dsi_panel_setup_vm_ops(panel, trusted_vm_env);
 
 	panel->panel_of_node = of_node;
@@ -3993,6 +4047,7 @@ error:
 
 void dsi_panel_put(struct dsi_panel *panel)
 {
+	flush_delayed_work(&panel->post_unprepare_work);
 	drm_panel_remove(&panel->drm_panel);
 
 	/* free resources allocated for ESD check */
@@ -4068,6 +4123,8 @@ int dsi_panel_drv_deinit(struct dsi_panel *panel)
 		DSI_ERR("invalid params\n");
 		return -EINVAL;
 	}
+
+	flush_delayed_work(&panel->post_unprepare_work);
 
 	mutex_lock(&panel->panel_lock);
 
@@ -4738,6 +4795,9 @@ int dsi_panel_prepare(struct dsi_panel *panel)
 		return -EINVAL;
 	}
 
+	/* Complete any deferred post-unprepare before re-initializing. */
+	dsi_panel_flush_deferred_off(panel);
+
 	mutex_lock(&panel->panel_lock);
 
 	if (panel->lp11_init) {
@@ -5122,6 +5182,8 @@ error:
 int dsi_panel_disable(struct dsi_panel *panel)
 {
 	int rc = 0;
+	u32 deferred_ms = 0;
+	bool defer_off;
 
 	if (!panel) {
 		DSI_ERR("invalid params\n");
@@ -5133,6 +5195,9 @@ int dsi_panel_disable(struct dsi_panel *panel)
 		return rc;
 	}
 	mutex_lock(&panel->panel_lock);
+
+	panel->deferred_off_ms = 0;
+	defer_off = dsi_panel_should_defer_off(panel);
 
 	/* Avoid sending panel off commands when ESD recovery is underway */
 	if (!atomic_read(&panel->esd_recovery_pending)) {
@@ -5148,7 +5213,8 @@ int dsi_panel_disable(struct dsi_panel *panel)
 			panel->power_mode == SDE_MODE_DPMS_LP2))
 			dsi_pwr_panel_regulator_mode_set(&panel->power_info,
 				"ibb", REGULATOR_MODE_STANDBY);
-		rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_OFF);
+		rc = dsi_panel_tx_cmd_set_internal(panel, DSI_CMD_SET_OFF,
+				defer_off ? &deferred_ms : NULL);
 		if (rc) {
 			/*
 			 * Sending panel off commands may fail when  DSI
@@ -5158,7 +5224,10 @@ int dsi_panel_disable(struct dsi_panel *panel)
 			 */
 			pr_warn_ratelimited("[%s] failed to send DSI_CMD_SET_OFF cmds, rc=%d\n",
 					panel->name, rc);
+			deferred_ms = 0;
 			rc = 0;
+		} else if (defer_off && deferred_ms) {
+			panel->deferred_off_ms = deferred_ms;
 		}
 	}
 	panel->panel_initialized = false;
@@ -5232,6 +5301,50 @@ int dsi_panel_post_unprepare(struct dsi_panel *panel)
 error:
 	mutex_unlock(&panel->panel_lock);
 	return rc;
+}
+
+static void dsi_panel_post_unprepare_work(struct work_struct *work)
+{
+	struct delayed_work *dwork = to_delayed_work(work);
+	struct dsi_panel *panel = container_of(dwork, struct dsi_panel,
+					       post_unprepare_work);
+	int rc;
+
+	rc = dsi_panel_post_unprepare(panel);
+	if (rc)
+		DSI_ERR("[%s] deferred post-unprepare failed, rc=%d\n",
+		       panel->name, rc);
+}
+
+bool dsi_panel_schedule_deferred_off(struct dsi_panel *panel)
+{
+	unsigned long delay;
+
+	if (!panel)
+		return false;
+
+	mutex_lock(&panel->panel_lock);
+	if (!panel->deferred_off_ms) {
+		mutex_unlock(&panel->panel_lock);
+		return false;
+	}
+
+	delay = msecs_to_jiffies(panel->deferred_off_ms);
+	panel->deferred_off_ms = 0;
+	mod_delayed_work(system_wq, &panel->post_unprepare_work, delay);
+	DSI_DEBUG("[%s] deferred post-unprepare in %lu ms\n",
+		  panel->name, jiffies_to_msecs(delay));
+	mutex_unlock(&panel->panel_lock);
+
+	return true;
+}
+
+void dsi_panel_flush_deferred_off(struct dsi_panel *panel)
+{
+	if (!panel)
+		return;
+
+	flush_delayed_work(&panel->post_unprepare_work);
 }
 
 #if defined(CONFIG_MACH_XIAOMI_VAYU) || defined(CONFIG_MACH_XIAOMI_NABU)

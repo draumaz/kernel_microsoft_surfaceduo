@@ -8263,6 +8263,9 @@ int dsi_display_prepare(struct dsi_display *display)
 	SDE_EVT32(SDE_EVTLOG_FUNC_ENTRY);
 	mutex_lock(&display->display_lock);
 
+	/* Finish any deferred panel power-off before re-enabling. */
+	dsi_panel_flush_deferred_off(display->panel);
+
 	display->hw_ownership = true;
 	mode = display->panel->cur_mode;
 
@@ -9132,10 +9135,12 @@ int dsi_display_unprepare(struct dsi_display *display)
 	dsi_display_ctrl_isr_configure(display, false);
 
 	if (!display->poms_pending && !is_skip_op_required(display)) {
-		rc = dsi_panel_post_unprepare(display->panel);
-		if (rc)
-			DSI_ERR("[%s] panel post-unprepare failed, rc=%d\n",
-			       display->name, rc);
+		if (!dsi_panel_schedule_deferred_off(display->panel)) {
+			rc = dsi_panel_post_unprepare(display->panel);
+			if (rc)
+				DSI_ERR("[%s] panel post-unprepare failed, rc=%d\n",
+				       display->name, rc);
+		}
 	}
 	display->hw_ownership = false;
 
