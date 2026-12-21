@@ -2508,10 +2508,12 @@ static int dwc3_gadget_run_stop(struct dwc3 *dwc, int is_on, int suspend)
 	if (!timeout) {
 		dev_err(dwc->dev, "failed to %s controller\n",
 				is_on ? "start" : "stop");
-		if (is_on)
+		if (is_on) {
 			dbg_event(0xFF, "STARTTOUT", reg);
-		else
+			dwc->pullups_connected = false;
+		} else {
 			dbg_event(0xFF, "STOPTOUT", reg);
+		}
 		return -ETIMEDOUT;
 	}
 
@@ -2527,7 +2529,8 @@ static int dwc3_gadget_run_stop_util(struct dwc3 *dwc)
 	case DWC3_GADGET_INACTIVE:
 		if (dwc->vbus_active && dwc->softconnect) {
 			ret = dwc3_gadget_run_stop(dwc, true, false);
-			dwc->gadget_state = DWC3_GADGET_ACTIVE;
+			if (!ret)
+				dwc->gadget_state = DWC3_GADGET_ACTIVE;
 			break;
 		}
 
@@ -2549,7 +2552,8 @@ static int dwc3_gadget_run_stop_util(struct dwc3 *dwc)
 
 		if (dwc->vbus_active) {
 			ret = dwc3_gadget_run_stop(dwc, true, false);
-			dwc->gadget_state = DWC3_GADGET_ACTIVE;
+			if (!ret)
+				dwc->gadget_state = DWC3_GADGET_ACTIVE;
 		}
 		break;
 	case DWC3_GADGET_CABLE_CONN:
@@ -2560,19 +2564,20 @@ static int dwc3_gadget_run_stop_util(struct dwc3 *dwc)
 
 		if (dwc->softconnect) {
 			ret = dwc3_gadget_run_stop(dwc, true, false);
-			dwc->gadget_state = DWC3_GADGET_ACTIVE;
+			if (!ret)
+				dwc->gadget_state = DWC3_GADGET_ACTIVE;
 		}
 		break;
 	case DWC3_GADGET_ACTIVE:
 		if (!dwc->vbus_active) {
-			dwc->gadget_state = DWC3_GADGET_SOFT_CONN;
 			ret = dwc3_gadget_run_stop(dwc, false, false);
+			dwc->gadget_state = DWC3_GADGET_SOFT_CONN;
 			break;
 		}
 
 		if (!dwc->softconnect) {
-			dwc->gadget_state = DWC3_GADGET_CABLE_CONN;
 			ret = dwc3_gadget_run_stop(dwc, false, false);
+			dwc->gadget_state = DWC3_GADGET_CABLE_CONN;
 			break;
 		}
 		break;
@@ -2673,11 +2678,11 @@ static int dwc3_gadget_pullup(struct usb_gadget *g, int is_on)
 
 	ret = dwc3_gadget_run_stop_util(dwc);
 	spin_unlock_irqrestore(&dwc->lock, flags);
-	if (!is_on && ret == -ETIMEDOUT) {
+	if (ret == -ETIMEDOUT) {
 		/*
-		 * If we fail to stop the controller then mark it as an error
-		 * event since it can lead the controller to go into an unknown
-		 * state.
+		 * If we fail to start/stop the controller then mark it as an
+		 * error event since it can lead the controller to go into an
+		 * unknown state.
 		 */
 		dbg_log_string("%s: error event seen\n", __func__);
 		dwc->err_evt_seen = true;
@@ -2690,7 +2695,7 @@ static int dwc3_gadget_pullup(struct usb_gadget *g, int is_on)
 	pm_runtime_put_autosuspend(dwc->dev);
 	dbg_event(0xFF, "Pullup put",
 		atomic_read(&dwc->dev->power.usage_count));
-	return 0;
+	return ret;
 }
 
 static void dwc3_gadget_enable_irq(struct dwc3 *dwc)
@@ -2778,6 +2783,7 @@ static int dwc3_gadget_vbus_session(struct usb_gadget *_gadget, int is_active)
 {
 	struct dwc3 *dwc = gadget_to_dwc(_gadget);
 	unsigned long flags;
+	bool needs_start;
 	int ret = 0;
 
 	if (dwc->dr_mode <= USB_DR_MODE_HOST)
@@ -2795,6 +2801,26 @@ static int dwc3_gadget_vbus_session(struct usb_gadget *_gadget, int is_active)
 
 	/* Mark that the vbus was powered */
 	dwc->vbus_active = is_active;
+	needs_start = is_active && dwc->softconnect &&
+			dwc->gadget_state != DWC3_GADGET_ACTIVE;
+
+	spin_unlock_irqrestore(&dwc->lock, flags);
+
+	/*
+	 * A first attach after boot can reach the controller through this
+	 * path without going through dwc3_gadget_pullup(is_on=1), which
+	 * performs the core soft reset before starting. Keep both start
+	 * paths consistent so the controller is not started from a stale
+	 * state.
+	 */
+	if (needs_start) {
+		ret = dwc3_device_core_soft_reset(dwc);
+		if (ret)
+			dev_warn(dwc->dev, "%s: Core soft reset failed %d\n",
+				 __func__, ret);
+	}
+
+	spin_lock_irqsave(&dwc->lock, flags);
 
 	ret = dwc3_gadget_run_stop_util(dwc);
 
@@ -2811,6 +2837,11 @@ static int dwc3_gadget_vbus_session(struct usb_gadget *_gadget, int is_active)
 	if (!is_active && ret == -ETIMEDOUT) {
 		dev_err(dwc->dev, "%s: Core soft reset...\n", __func__);
 		dwc3_device_core_soft_reset(dwc);
+	} else if (is_active && ret == -ETIMEDOUT) {
+		dbg_log_string("%s: error event seen\n", __func__);
+		dwc->err_evt_seen = true;
+		dwc3_notify_event(dwc, DWC3_CONTROLLER_ERROR_EVENT, 0);
+		dwc3_notify_event(dwc, DWC3_CONTROLLER_NOTIFY_CLEAR_DB, 0);
 	}
 
 	enable_irq(dwc->irq);
