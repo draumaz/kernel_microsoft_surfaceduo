@@ -18,6 +18,7 @@
 #include <linux/spi/spi.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
+#include <linux/wait.h>
 
 /*
  * spi-hid-dev events which may occur on the event callback function.
@@ -212,10 +213,13 @@ struct spi_hid {
 	struct spi_hid_input_buf response;
 
 	spinlock_t		input_lock;
+	wait_queue_head_t	input_done_wait;
+	wait_queue_head_t	ready_wait;
 
 	u32 device_descriptor_register;
 	u32 input_transfer_pending;
 	u32 input_stage;
+	bool input_in_flight;
 
 	u16 hid_desc_addr;
 	u8 power_state;
@@ -232,6 +236,12 @@ struct spi_hid {
 	* true, the ll_close and ll_open functions will not cause power state changes
 	*/
 	bool refresh_in_progress;
+	bool boot_init_done;
+	bool hid_opened;
+	bool opening;
+	bool output_aborted;
+	bool suspended;
+	bool irq_suspended;
 
 	bool irq_enabled;
 

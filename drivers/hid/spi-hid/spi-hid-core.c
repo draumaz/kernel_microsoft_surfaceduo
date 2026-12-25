@@ -39,6 +39,7 @@
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/hid.h>
+#include <linux/pm.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/pinctrl/consumer.h>
@@ -202,6 +203,29 @@ static int spi_hid_input_async(struct spi_hid *shid, void *buf, u16 length,
 	return ret;
 }
 
+static bool spi_hid_input_busy(struct spi_hid *shid)
+{
+	unsigned long flags;
+	bool busy;
+
+	spin_lock_irqsave(&shid->input_lock, flags);
+	busy = shid->input_in_flight;
+	spin_unlock_irqrestore(&shid->input_lock, flags);
+
+	return busy;
+}
+
+static void spi_hid_finish_input_locked(struct spi_hid *shid, bool schedule_err)
+{
+	shid->input_stage = SPI_HID_INPUT_STAGE_IDLE;
+	shid->input_transfer_pending = 0;
+	shid->input_in_flight = false;
+	wake_up_all(&shid->input_done_wait);
+	if (schedule_err)
+		schedule_work(&shid->error_work);
+	schedule_work(&shid->irq_enable_work);
+}
+
 static int spi_hid_output(struct spi_hid *shid, void *buf, u16 length)
 {
 	struct spi_transfer transfer;
@@ -216,6 +240,18 @@ static int spi_hid_output(struct spi_hid *shid, void *buf, u16 length)
 	spi_message_init_with_transfers(&message, &transfer, 1);
 
 	/*
+	 * Serialize output writes against the two-stage async input read
+	 * (header -> body) so Surface G6 framing is never interleaved.
+	 */
+	disable_irq(shid->spi->irq);
+	if (!wait_event_timeout(shid->input_done_wait,
+				!spi_hid_input_busy(shid),
+				msecs_to_jiffies(500))) {
+		dev_err(&shid->spi->dev,
+			"timed out waiting for in-flight input before output\n");
+	}
+
+	/*
 	 * REVISIT: Should output be asynchronous?
 	 *
 	 * According to Documentation/hid/hid-transport.rst, ->output_report()
@@ -228,6 +264,8 @@ static int spi_hid_output(struct spi_hid *shid, void *buf, u16 length)
 
 	trace_spi_hid_output_end(shid, transfer.tx_buf,
 			transfer.len, NULL, 0, ret);
+
+	enable_irq(shid->spi->irq);
 
 	if (ret) {
 		shid->bus_error_count++;
@@ -300,47 +338,114 @@ static void spi_hid_stop_hid(struct spi_hid *shid)
 static int spi_hid_error_handler(struct spi_hid *shid)
 {
 	struct device *dev = &shid->spi->dev;
+	struct hid_device *hid = NULL;
+	unsigned long flags;
 	int ret = 0;
 
 	mutex_lock(&shid->power_lock);
-	if (shid->power_state == SPI_HID_POWER_MODE_OFF)
-		goto out;
+	if (shid->power_state == SPI_HID_POWER_MODE_OFF || shid->suspended) {
+		mutex_unlock(&shid->power_lock);
+		return 0;
+	}
 
 	dev_err(dev, "Error Handler\n");
 
-	if (shid->attempts++ >= SPI_HID_MAX_RESET_ATTEMPTS) {
-		dev_err(dev, "unresponsive device, aborting.\n");
-		spi_hid_stop_hid(shid);
-		spi_hid_power_down(shid);
-
-		ret = -ESHUTDOWN;
-		goto out;
+	if (shid->irq_enabled) {
+		disable_irq(shid->spi->irq);
+		shid->irq_enabled = false;
 	}
 
-	shid->ready = false;
-	sysfs_notify(&dev->kobj, NULL, "ready");
+	if (!wait_event_timeout(shid->input_done_wait,
+				!spi_hid_input_busy(shid),
+				msecs_to_jiffies(500))) {
+		dev_warn(dev, "%s: timed out draining in-flight input\n",
+			 __func__);
+	}
+	flush_work(&shid->irq_enable_work);
+
+	shid->output_aborted = true;
+	complete_all(&shid->output_done);
+
+	if (shid->attempts++ >= SPI_HID_MAX_RESET_ATTEMPTS) {
+		dev_err(dev, "unresponsive device, aborting.\n");
+		hid = spi_hid_disconnect_hid(shid);
+		shid->power_state = SPI_HID_POWER_MODE_OFF;
+		wake_up_all(&shid->ready_wait);
+		spi_hid_power_down(shid);
+		mutex_unlock(&shid->power_lock);
+
+		if (hid) {
+			cancel_work_sync(&shid->create_device_work);
+			cancel_work_sync(&shid->refresh_device_work);
+			hid_destroy_device(hid);
+		}
+
+		return -ESHUTDOWN;
+	}
+
+	if (!shid->opening && shid->hid) {
+		shid->refresh_in_progress = true;
+		hid = spi_hid_disconnect_hid(shid);
+	} else {
+		shid->ready = false;
+		sysfs_notify(&dev->kobj, NULL, "ready");
+	}
 
 	ret = pinctrl_select_state(shid->pinctrl, shid->pinctrl_reset);
 	if (ret) {
 		dev_err(dev, "Power Reset failed\n");
-		goto out;
+		wake_up_all(&shid->ready_wait);
+		mutex_unlock(&shid->power_lock);
+		if (hid) {
+			hid_destroy_device(hid);
+			mutex_lock(&shid->power_lock);
+			shid->refresh_in_progress = false;
+			mutex_unlock(&shid->power_lock);
+		}
+		return ret;
 	}
+
 	shid->power_state = SPI_HID_POWER_MODE_OFF;
+	spin_lock_irqsave(&shid->input_lock, flags);
 	shid->input_stage = SPI_HID_INPUT_STAGE_IDLE;
 	shid->input_transfer_pending = 0;
+	shid->input_in_flight = false;
+	wake_up_all(&shid->input_done_wait);
+	spin_unlock_irqrestore(&shid->input_lock, flags);
+	mutex_unlock(&shid->power_lock);
+
+	/*
+	 * Notify userspace immediately outside power_lock/shid->lock so
+	 * touchpen@1.0-service drops the stale /dev/hidraw fd while the
+	 * controller resets (avoids ABBA deadlock with hidraw minors_lock).
+	 */
+	if (hid)
+		hid_destroy_device(hid);
+
 	cancel_work_sync(&shid->reset_work);
 
 	/* Drive reset for at least 100 ms */
 	msleep(100);
 
+	mutex_lock(&shid->power_lock);
 	shid->power_state = SPI_HID_POWER_MODE_ACTIVE;
+	shid->output_aborted = false;
 	ret = pinctrl_select_state(shid->pinctrl, shid->pinctrl_active);
 	if (ret) {
 		dev_err(dev, "Power Restart failed\n");
-		goto out;
+		shid->power_state = SPI_HID_POWER_MODE_OFF;
+		wake_up_all(&shid->ready_wait);
+		mutex_unlock(&shid->power_lock);
+		return ret;
 	}
 
-out:
+	if (shid->suspended) {
+		shid->irq_suspended = true;
+	} else if (!shid->irq_enabled) {
+		enable_irq(shid->spi->irq);
+		shid->irq_enabled = true;
+	}
+
 	mutex_unlock(&shid->power_lock);
 	return ret;
 }
@@ -367,33 +472,51 @@ static void spi_hid_reset_work(struct work_struct *work)
 		container_of(work, struct spi_hid, reset_work);
 	struct device *dev = &shid->spi->dev;
 	struct spi_hid_output_buf *buf = &shid->output;
+	struct hid_device *hid = NULL;
 	int ret;
 
 	trace_spi_hid_reset_work(shid);
 
 	dev_dbg(dev, "Reset Handler\n");
 	if (shid->ready) {
-		dev_err(dev, "Spontaneous FW reset!");
-		shid->ready = false;
+		dev_err(dev, "Spontaneous FW reset!\n");
 		shid->dir_count++;
-		sysfs_notify(&dev->kobj, NULL, "ready");
+		mutex_lock(&shid->power_lock);
+		shid->output_aborted = true;
+		complete_all(&shid->output_done);
+		if (!shid->opening && shid->hid) {
+			shid->refresh_in_progress = true;
+			hid = spi_hid_disconnect_hid(shid);
+		} else {
+			shid->ready = false;
+			sysfs_notify(&dev->kobj, NULL, "ready");
+		}
+		mutex_unlock(&shid->power_lock);
+		if (hid)
+			hid_destroy_device(hid);
 	}
 
 	if (flush_work(&shid->create_device_work))
 		dev_err(dev, "Reset handler waited for create_device_work");
 
-	if (shid->power_state == SPI_HID_POWER_MODE_OFF) {
-		return;
-	}
-
 	if (flush_work(&shid->refresh_device_work))
 		dev_err(dev, "Reset handler waited for refresh_device_work");
 
+	mutex_lock(&shid->power_lock);
+	if (shid->power_state == SPI_HID_POWER_MODE_OFF || shid->suspended) {
+		mutex_unlock(&shid->power_lock);
+		return;
+	}
+	mutex_unlock(&shid->power_lock);
+
+	mutex_lock(&shid->lock);
+	shid->output_aborted = false;
 	memset(&buf->body, 0x00, SPI_HID_OUTPUT_BODY_LEN);
 	spi_hid_output_header(buf->header, shid->hid_desc_addr,
 			round_up(sizeof(buf->body), 4));
-	ret =  spi_hid_output(shid, buf, SPI_HID_OUTPUT_HEADER_LEN +
+	ret = spi_hid_output(shid, buf, SPI_HID_OUTPUT_HEADER_LEN +
 			SPI_HID_OUTPUT_BODY_LEN);
+	mutex_unlock(&shid->lock);
 	if (ret) {
 		dev_err(dev, "failed to send device descriptor request\n");
 		schedule_work(&shid->error_work);
@@ -537,6 +660,8 @@ static int spi_hid_sync_request(struct spi_hid *shid, u16 output_register,
 	struct device *dev = &shid->spi->dev;
 	int ret = 0;
 
+	shid->output_aborted = false;
+	reinit_completion(&shid->output_done);
 
 	ret = spi_hid_send_output_report(shid, output_register,
 			report);
@@ -549,11 +674,15 @@ static int spi_hid_sync_request(struct spi_hid *shid, u16 output_register,
 	ret = wait_for_completion_interruptible_timeout(&shid->output_done,
 			msecs_to_jiffies(1000));
 	mutex_lock(&shid->lock);
+	if (ret < 0)
+		return ret;
 	if (ret == 0) {
 		dev_err(dev, "response timed out\n");
 		schedule_work(&shid->error_work);
 		return -ETIMEDOUT;
 	}
+	if (shid->output_aborted)
+		return -ENODEV;
 
 	return 0;
 }
@@ -721,6 +850,7 @@ static int spi_hid_create_device(struct spi_hid *shid)
 	 */
 	shid->ready = true;
 	sysfs_notify(&dev->kobj, NULL, "ready");
+	wake_up_all(&shid->ready_wait);
 
 	ret = hid_add_device(hid);
 	if (ret) {
@@ -743,7 +873,7 @@ static void spi_hid_create_device_work(struct work_struct *work)
 	struct spi_hid *shid =
 		container_of(work, struct spi_hid, create_device_work);
 	struct device *dev = &shid->spi->dev;
-	u8 prev_state = shid->power_state;
+	u8 prev_state;
 	int ret;
 
 	trace_spi_hid_create_device_work(shid);
@@ -759,29 +889,52 @@ static void spi_hid_create_device_work(struct work_struct *work)
 	ret = spi_hid_create_device(shid);
 	if (ret) {
 		dev_err(dev, "Failed to create hid device\n");
+		mutex_lock(&shid->power_lock);
+		if (shid->boot_init_done)
+			shid->refresh_in_progress = false;
+		mutex_unlock(&shid->power_lock);
 		return;
 	}
 
 	shid->attempts = 0;
-	if (shid->irq_enabled) {
-		disable_irq(shid->spi->irq);
-		shid->irq_enabled = false;
-	} else {
-		dev_err(dev, "%s called with interrupt already disabled\n",
-								__func__);
-		shid->logic_error_count++;
-		shid->logic_last_error = -ENOEXEC;
-	}
-	ret = spi_hid_power_down(shid);
-	if (ret) {
-		dev_err(dev, "%s: could not power down\n", __func__);
-		return;
-	}
 
-	shid->power_state = SPI_HID_POWER_MODE_OFF;
-	dev_err(dev, "%s: %s -> %s\n", __func__,
-			spi_hid_power_mode_string(prev_state),
-			spi_hid_power_mode_string(shid->power_state));
+	mutex_lock(&shid->power_lock);
+	prev_state = shid->power_state;
+	if (!shid->boot_init_done) {
+		shid->boot_init_done = true;
+		if (!shid->hid_opened) {
+			if (shid->irq_enabled) {
+				disable_irq(shid->spi->irq);
+				shid->irq_enabled = false;
+			} else {
+				dev_err(dev, "%s called with interrupt already disabled\n",
+						__func__);
+				shid->logic_error_count++;
+				shid->logic_last_error = -ENOEXEC;
+			}
+			wait_event_timeout(shid->input_done_wait,
+					   !spi_hid_input_busy(shid),
+					   msecs_to_jiffies(500));
+			flush_work(&shid->irq_enable_work);
+			shid->ready = false;
+			sysfs_notify(&dev->kobj, NULL, "ready");
+			wake_up_all(&shid->ready_wait);
+			ret = spi_hid_power_down(shid);
+			if (ret) {
+				dev_err(dev, "%s: could not power down\n", __func__);
+				mutex_unlock(&shid->power_lock);
+				return;
+			}
+			shid->power_state = SPI_HID_POWER_MODE_OFF;
+			dev_err(dev, "%s: %s -> %s\n", __func__,
+					spi_hid_power_mode_string(prev_state),
+					spi_hid_power_mode_string(shid->power_state));
+		}
+	} else {
+		shid->refresh_in_progress = false;
+		dev_info(dev, "%s: recreated HID device after reset\n", __func__);
+	}
+	mutex_unlock(&shid->power_lock);
 }
 
 static void spi_hid_refresh_device_work(struct work_struct *work)
@@ -805,47 +958,57 @@ static void spi_hid_refresh_device_work(struct work_struct *work)
 
 	mutex_lock(&shid->power_lock);
 
-	if (shid->power_state == SPI_HID_POWER_MODE_OFF)
-		goto out;
+	if (shid->power_state == SPI_HID_POWER_MODE_OFF || shid->suspended) {
+		mutex_unlock(&shid->power_lock);
+		return;
+	}
 
 	mutex_lock(&shid->lock);
 	ret = spi_hid_report_descriptor_request(shid);
 	mutex_unlock(&shid->lock);
 	if (ret < 0) {
 		dev_err(dev, "Refresh: failed report descriptor request, error %d", ret);
-		goto out;
+		mutex_unlock(&shid->power_lock);
+		return;
 	}
 
 	new_crc32 = crc32_le(0, (unsigned char const *) shid->response.content, (size_t)ret);
-	if (new_crc32 == shid->report_descriptor_crc32)
-	{
-		dev_dbg(dev, "Refresh device work - returning\n");
+	if (shid->opening) {
+		shid->report_descriptor_crc32 = new_crc32;
 		shid->ready = true;
 		sysfs_notify(&dev->kobj, NULL, "ready");
-		goto out;
+		wake_up_all(&shid->ready_wait);
+		mutex_unlock(&shid->power_lock);
+		return;
 	}
 
+	/*
+	 * Always recreate the HID device after a runtime reset so
+	 * vendor.surface.touchpen@1.0-service reopens /dev/hidraw and
+	 * re-applies full digitizer/pen configuration.
+	 */
 	dev_err(dev, "Re-creating the HID device\n");
 
 	shid->report_descriptor_crc32 = new_crc32;
 	shid->refresh_in_progress = true;
 
 	hid = spi_hid_disconnect_hid(shid);
-	if (hid) {
+	mutex_unlock(&shid->power_lock);
+
+	if (hid)
 		hid_destroy_device(hid);
-	}
 
 	ret = spi_hid_create_device(shid);
-	if (ret) {
+	if (ret)
 		dev_err(dev, "Failed to create hid device\n");
-		goto out;
-	}
 
+	mutex_lock(&shid->power_lock);
 	shid->refresh_in_progress = false;
-	shid->ready = true;
-	sysfs_notify(&dev->kobj, NULL, "ready");
-
-out:
+	if (!ret && shid->power_state == SPI_HID_POWER_MODE_ACTIVE) {
+		shid->ready = true;
+		sysfs_notify(&dev->kobj, NULL, "ready");
+		wake_up_all(&shid->ready_wait);
+	}
 	mutex_unlock(&shid->power_lock);
 }
 
@@ -861,8 +1024,12 @@ static void spi_hid_input_body_complete(void *_shid)
 	struct spi_hid_input_header header;
 
 	spin_lock_irqsave(&shid->input_lock, flags);
-	if (!shid->powered)
+	shid->input_stage = SPI_HID_INPUT_STAGE_IDLE;
+
+	if (!shid->powered) {
+		spi_hid_finish_input_locked(shid, false);
 		goto out;
+	}
 
 	trace_spi_hid_input_body_complete(shid,
 			shid->input_transfer[0].tx_buf,
@@ -871,22 +1038,19 @@ static void spi_hid_input_body_complete(void *_shid)
 			shid->input_transfer[1].len,
 			shid->input_message.status);
 
-	shid->input_stage = SPI_HID_INPUT_STAGE_IDLE;
-
 	if (shid->input_message.status < 0) {
 		dev_warn(dev, "error reading body, resetting %d\n",
 				shid->input_message.status);
 		shid->bus_error_count++;
 		shid->bus_last_error = shid->input_message.status;
-		shid->input_transfer_pending = 0;
-		schedule_work(&shid->error_work);
-		schedule_work(&shid->irq_enable_work);
+		spi_hid_finish_input_locked(shid, true);
 		goto out;
 	}
 
 	if (shid->power_state == SPI_HID_POWER_MODE_OFF) {
 		dev_warn(dev, "input body complete called while device is "
 				"off\n");
+		spi_hid_finish_input_locked(shid, false);
 		goto out;
 	}
 
@@ -901,9 +1065,7 @@ static void spi_hid_input_body_complete(void *_shid)
 	ret = spi_hid_process_input_report(shid, buf);
 	if (ret) {
 		dev_err(dev, "failed input callback: %d\n", ret);
-		schedule_work(&shid->error_work);
-		shid->input_transfer_pending = 0;
-		schedule_work(&shid->irq_enable_work);
+		spi_hid_finish_input_locked(shid, true);
 		goto out;
 	}
 
@@ -916,9 +1078,13 @@ static void spi_hid_input_body_complete(void *_shid)
 		ret = spi_hid_input_async(shid, buf->header,
 				sizeof(buf->header),
 				spi_hid_input_header_complete);
-		if (ret)
+		if (ret) {
 			dev_err(dev, "failed to start header --> %d\n", ret);
+			spi_hid_finish_input_locked(shid, true);
+		}
 	} else {
+		shid->input_in_flight = false;
+		wake_up_all(&shid->input_done_wait);
 		schedule_work(&shid->irq_enable_work);
 	}
 
@@ -936,8 +1102,10 @@ static void spi_hid_input_header_complete(void *_shid)
 	int ret = 0;
 
 	spin_lock_irqsave(&shid->input_lock, flags);
-	if (!shid->powered)
+	if (!shid->powered) {
+		spi_hid_finish_input_locked(shid, false);
 		goto out;
+	}
 
 	trace_spi_hid_input_header_complete(shid,
 			shid->input_transfer[0].tx_buf,
@@ -951,15 +1119,14 @@ static void spi_hid_input_header_complete(void *_shid)
 				shid->input_message.status);
 		shid->bus_error_count++;
 		shid->bus_last_error = shid->input_message.status;
-		shid->input_transfer_pending = 0;
-		schedule_work(&shid->error_work);
-		schedule_work(&shid->irq_enable_work);
+		spi_hid_finish_input_locked(shid, true);
 		goto out;
 	}
 
 	if (shid->power_state == SPI_HID_POWER_MODE_OFF) {
 		dev_warn(dev, "input header complete called while device is "
 				"off\n");
+		spi_hid_finish_input_locked(shid, false);
 		goto out;
 	}
 
@@ -975,8 +1142,7 @@ static void spi_hid_input_header_complete(void *_shid)
 						false);
 		shid->bus_error_count++;
 		shid->bus_last_error = ret;
-		shid->input_transfer_pending = 0;
-		schedule_work(&shid->irq_enable_work);
+		spi_hid_finish_input_locked(shid, false);
 		goto out;
 	}
 
@@ -993,13 +1159,12 @@ static void spi_hid_input_header_complete(void *_shid)
 
 	ret = spi_hid_input_async(shid, buf->body, header.report_length,
 			spi_hid_input_body_complete);
-	if (ret)
+	if (ret) {
 		dev_err(dev, "failed body async transfer: %d\n", ret);
+		spi_hid_finish_input_locked(shid, true);
+	}
 
 out:
-	if (ret)
-		shid->input_transfer_pending = 0;
-
 	spin_unlock_irqrestore(&shid->input_lock, flags);
 }
 
@@ -1012,6 +1177,7 @@ static int spi_hid_bus_input_report(struct spi_hid *shid)
 	if (shid->input_transfer_pending++)
 		return 0;
 
+	shid->input_in_flight = true;
 	ret = spi_hid_input_async(shid, shid->input.header,
 			sizeof(shid->input.header),
 			spi_hid_input_header_complete);
@@ -1112,11 +1278,16 @@ static void spi_hid_irq_enable_work(struct work_struct *work)
 {
 	struct spi_hid *shid =
 		container_of(work, struct spi_hid, irq_enable_work);
+	unsigned long flags;
+	bool should_enable;
 
-	if (shid->irq_disabled_handler) {
-		shid->irq_disabled_handler = false;
+	spin_lock_irqsave(&shid->input_lock, flags);
+	should_enable = shid->irq_disabled_handler;
+	shid->irq_disabled_handler = false;
+	spin_unlock_irqrestore(&shid->input_lock, flags);
+
+	if (should_enable)
 		enable_irq(shid->spi->irq);
-	}
 }
 
 static irqreturn_t spi_hid_dev_irq(int irq, void *_shid)
@@ -1140,8 +1311,7 @@ static irqreturn_t spi_hid_dev_irq(int irq, void *_shid)
 
 	if (ret) {
 		dev_err(dev, "Input transaction failed: %d\n", ret);
-		schedule_work(&shid->error_work);
-		schedule_work(&shid->irq_enable_work);
+		spi_hid_finish_input_locked(shid, true);
 	}
 	spin_unlock(&shid->input_lock);
 
@@ -1174,11 +1344,27 @@ static int spi_hid_ll_open(struct hid_device *hid)
 	struct spi_device *spi = hid->driver_data;
 	struct spi_hid *shid = spi_get_drvdata(spi);
 	struct device *dev = &spi->dev;
-	u8 prev_state = shid->power_state;
+	u8 prev_state;
 	int ret;
 
-	if (shid->refresh_in_progress || prev_state == SPI_HID_POWER_MODE_ACTIVE)
+	mutex_lock(&shid->power_lock);
+	prev_state = shid->power_state;
+	shid->hid_opened = true;
+
+	if (shid->refresh_in_progress || prev_state == SPI_HID_POWER_MODE_ACTIVE) {
+		mutex_unlock(&shid->power_lock);
+		if (!wait_event_timeout(shid->ready_wait,
+					shid->ready || shid->power_state == SPI_HID_POWER_MODE_OFF,
+					msecs_to_jiffies(1000))) {
+			dev_warn(dev, "%s: timed out waiting for ready\n", __func__);
+		}
 		return 0;
+	}
+
+	shid->opening = true;
+	shid->ready = false;
+	shid->attempts = 0;
+	shid->output_aborted = false;
 
 	ret = spi_hid_assert_reset(shid);
 	if (ret) {
@@ -1209,20 +1395,28 @@ static int spi_hid_ll_open(struct hid_device *hid)
 		goto err2;
 	}
 
-	/*
-	 * The controller needs time to boot after reset before it can answer
-	 * get/set feature reports. Userspace (the touch HAL) starts issuing
-	 * them as soon as open returns, so wait here and only then advertise
-	 * the transport as ready. Without this the first raw_request() fails
-	 * with -ENODEV and touch stays dead until the next screen on/off cycle.
-	 */
-	msleep(200);
-	shid->ready = true;
-	sysfs_notify(&dev->kobj, NULL, "ready");
+	mutex_unlock(&shid->power_lock);
 
+	/*
+	 * Wait for the actual RESET_RESP -> DEVICE_DESC -> REPORT_DESC
+	 * handshake instead of a blind msleep(200) so userspace never races
+	 * an unready controller on open.
+	 */
+	if (!wait_event_timeout(shid->ready_wait,
+				shid->ready || shid->power_state == SPI_HID_POWER_MODE_OFF,
+				msecs_to_jiffies(1000))) {
+		dev_warn(dev, "%s: timed out waiting for firmware ready, marking ready\n",
+			 __func__);
+		shid->ready = true;
+		sysfs_notify(&dev->kobj, NULL, "ready");
+	}
+
+	mutex_lock(&shid->power_lock);
+	shid->opening = false;
 	dev_err(dev, "%s: %s -> %s\n", __func__,
 			spi_hid_power_mode_string(prev_state),
 			spi_hid_power_mode_string(shid->power_state));
+	mutex_unlock(&shid->power_lock);
 
 	return 0;
 
@@ -1230,10 +1424,17 @@ err2:
 	spi_hid_power_down(shid);
 
 err1:
+	if (shid->irq_enabled) {
+		disable_irq(spi->irq);
+		shid->irq_enabled = false;
+	}
 	shid->power_state = SPI_HID_POWER_MODE_OFF;
 	pinctrl_select_state(shid->pinctrl, shid->pinctrl_sleep);
 
 err0:
+	shid->opening = false;
+	shid->hid_opened = false;
+	mutex_unlock(&shid->power_lock);
 	return ret;
 }
 
@@ -1242,13 +1443,17 @@ static void spi_hid_ll_close(struct hid_device *hid)
 	struct spi_device *spi = hid->driver_data;
 	struct spi_hid *shid = spi_get_drvdata(spi);
 	struct device *dev = &spi->dev;
-	u8 prev_state = shid->power_state;
+	u8 prev_state;
 	int ret;
 
-	if (shid->refresh_in_progress || prev_state == SPI_HID_POWER_MODE_OFF)
+	if (shid->refresh_in_progress)
 		return;
 
 	mutex_lock(&shid->power_lock);
+	shid->hid_opened = false;
+	prev_state = shid->power_state;
+	if (prev_state == SPI_HID_POWER_MODE_OFF)
+		goto out;
 
 	if (shid->irq_enabled) {
 		disable_irq(shid->spi->irq);
@@ -1260,8 +1465,14 @@ static void spi_hid_ll_close(struct hid_device *hid)
 		shid->logic_last_error = -ENOEXEC;
 	}
 
+	wait_event_timeout(shid->input_done_wait,
+			   !spi_hid_input_busy(shid),
+			   msecs_to_jiffies(500));
+	flush_work(&shid->irq_enable_work);
+
 	shid->ready = false;
 	sysfs_notify(&dev->kobj, NULL, "ready");
+	wake_up_all(&shid->ready_wait);
 	shid->attempts = 0;
 	ret = spi_hid_power_down(shid);
 	if (ret) {
@@ -1667,6 +1878,8 @@ static int spi_hid_probe(struct spi_device *spi)
 	shid->hid_desc_addr = shid->device_descriptor_register;
 
 	spin_lock_init(&shid->input_lock);
+	init_waitqueue_head(&shid->input_done_wait);
+	init_waitqueue_head(&shid->ready_wait);
 	INIT_WORK(&shid->reset_work, spi_hid_reset_work);
 	INIT_WORK(&shid->create_device_work, spi_hid_create_device_work);
 	INIT_WORK(&shid->refresh_device_work, spi_hid_refresh_device_work);
@@ -1739,6 +1952,57 @@ static int spi_hid_remove(struct spi_device *spi)
 	return 0;
 }
 
+#ifdef CONFIG_PM_SLEEP
+static int spi_hid_suspend(struct device *dev)
+{
+	struct spi_device *spi = to_spi_device(dev);
+	struct spi_hid *shid = spi_get_drvdata(spi);
+
+	mutex_lock(&shid->power_lock);
+	shid->suspended = true;
+	if (shid->irq_enabled) {
+		disable_irq(shid->spi->irq);
+		shid->irq_enabled = false;
+		shid->irq_suspended = true;
+	}
+	mutex_unlock(&shid->power_lock);
+
+	if (!wait_event_timeout(shid->input_done_wait,
+				!spi_hid_input_busy(shid),
+				msecs_to_jiffies(500))) {
+		dev_warn(dev, "%s: timed out draining in-flight input\n",
+			 __func__);
+	}
+	flush_work(&shid->irq_enable_work);
+	flush_work(&shid->error_work);
+	flush_work(&shid->reset_work);
+
+	return 0;
+}
+
+static int spi_hid_resume(struct device *dev)
+{
+	struct spi_device *spi = to_spi_device(dev);
+	struct spi_hid *shid = spi_get_drvdata(spi);
+
+	mutex_lock(&shid->power_lock);
+	shid->suspended = false;
+	if (shid->irq_suspended) {
+		shid->irq_suspended = false;
+		if (shid->power_state == SPI_HID_POWER_MODE_ACTIVE &&
+		    !shid->irq_enabled) {
+			enable_irq(shid->spi->irq);
+			shid->irq_enabled = true;
+		}
+	}
+	mutex_unlock(&shid->power_lock);
+
+	return 0;
+}
+#endif
+
+static SIMPLE_DEV_PM_OPS(spi_hid_pm_ops, spi_hid_suspend, spi_hid_resume);
+
 static const struct spi_device_id spi_hid_id_table[] = {
 	{ "hid", 0 },
 	{ "hid-over-spi", 0 },
@@ -1750,6 +2014,7 @@ static struct spi_driver spi_hid_driver = {
 	.driver = {
 		.name	= "spi_hid",
 		.owner	= THIS_MODULE,
+		.pm	= &spi_hid_pm_ops,
 		.of_match_table = of_match_ptr(spi_hid_of_match),
 	},
 	.probe		= spi_hid_probe,
