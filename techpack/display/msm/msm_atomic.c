@@ -17,10 +17,9 @@
  */
 #include <drm/drm_panel.h>
 #include <drm/drm_connector.h>
-#include <linux/completion.h>
-#include <linux/kthread.h>
 #include <linux/module.h>
 #include <linux/slab.h>
+#include <linux/workqueue.h>
 
 #include "msm_drv.h"
 #include "msm_gem.h"
@@ -38,17 +37,15 @@ MODULE_PARM_DESC(duo_parallel_dsi_pre_enable,
 
 struct msm_pre_enable_job {
 	struct drm_encoder *encoder;
-	struct task_struct *thread;
-	struct completion done;
+	struct work_struct work;
 };
 
-static int msm_pre_enable_job_thread(void *data)
+static void msm_pre_enable_job_work(struct work_struct *work)
 {
-	struct msm_pre_enable_job *job = data;
+	struct msm_pre_enable_job *job =
+		container_of(work, struct msm_pre_enable_job, work);
 
 	drm_bridge_pre_enable(job->encoder->bridge);
-	complete(&job->done);
-	return 0;
 }
 
 struct msm_commit {
@@ -487,32 +484,21 @@ static void msm_atomic_helper_commit_modeset_enables(struct drm_device *dev,
 
 					jobs[n].encoder =
 						connector->state->best_encoder;
-					init_completion(&jobs[n].done);
+					INIT_WORK(&jobs[n].work,
+						  msm_pre_enable_job_work);
 					n++;
 				}
 
 				if (n == conn_enable_count) {
-					for (i = 0; i < n; i++) {
-						jobs[i].thread = kthread_run(
-							msm_pre_enable_job_thread,
-							&jobs[i], "msm_preen%d", i);
-						if (IS_ERR(jobs[i].thread)) {
-							jobs[i].thread = NULL;
-							msm_pre_enable_job_thread(
-								&jobs[i]);
-						}
-					}
+					for (i = 1; i < n; i++)
+						queue_work(system_unbound_wq,
+							   &jobs[i].work);
 
-					for (i = 0; i < n; i++)
-						wait_for_completion(&jobs[i].done);
+					drm_bridge_pre_enable(
+						jobs[0].encoder->bridge);
 
-					for (i = 0; i < n; i++) {
-						if (jobs[i].thread) {
-							kthread_stop(
-								jobs[i].thread);
-							jobs[i].thread = NULL;
-						}
-					}
+					for (i = 1; i < n; i++)
+						flush_work(&jobs[i].work);
 
 					for (i = 0; i < n; i++) {
 						const struct

@@ -9153,6 +9153,14 @@ int dsi_display_unprepare(struct dsi_display *display)
 	return rc;
 }
 
+void dsi_display_flush_deferred_off(struct dsi_display *display)
+{
+	if (!display || !display->panel)
+		return;
+
+	dsi_panel_flush_deferred_off(display->panel);
+}
+
 #if defined(CONFIG_MACH_XIAOMI_VAYU) || defined(CONFIG_MACH_XIAOMI_NABU)
 int dsi_display_esd_irq_ctrl(struct dsi_display *display,
 			bool enable)

@@ -4016,7 +4016,7 @@ static int sde_kms_pm_suspend(struct device *dev)
 	struct drm_connector_list_iter conn_iter;
 	struct drm_atomic_state *state = NULL;
 	struct sde_kms *sde_kms;
-	int ret = 0, num_crtcs = 0;
+	int ret = 0, num_crtcs = 0, i;
 
 	if (!dev)
 		return -EINVAL;
@@ -4143,6 +4143,10 @@ unlock:
 
 	drm_modeset_drop_locks(&ctx);
 	drm_modeset_acquire_fini(&ctx);
+
+	/* Ensure any deferred Duo panel post-unprepare completes before suspend. */
+	for (i = 0; i < sde_kms->dsi_display_count; i++)
+		dsi_display_flush_deferred_off(sde_kms->dsi_displays[i]);
 
 	/*
 	 * pm runtime driver avoids multiple runtime_suspend API call by

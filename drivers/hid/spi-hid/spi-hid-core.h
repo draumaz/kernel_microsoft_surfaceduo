@@ -239,8 +239,10 @@ struct spi_hid {
 	bool boot_init_done;
 	bool hid_opened;
 	bool opening;
+	bool d3_resuming;
 	bool output_aborted;
 	bool suspended;
+	bool rpm_suspended;
 	bool irq_suspended;
 
 	bool irq_enabled;

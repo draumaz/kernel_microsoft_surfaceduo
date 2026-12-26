@@ -10,6 +10,7 @@
 #include <linux/of_gpio.h>
 #include <linux/pwm.h>
 #include <linux/module.h>
+#include <linux/pm_wakeup.h>
 #include <linux/workqueue.h>
 #include <video/mipi_display.h>
 
@@ -5330,6 +5331,8 @@ bool dsi_panel_schedule_deferred_off(struct dsi_panel *panel)
 	}
 
 	delay = msecs_to_jiffies(panel->deferred_off_ms);
+	if (panel->parent)
+		pm_wakeup_event(panel->parent, panel->deferred_off_ms + 50);
 	panel->deferred_off_ms = 0;
 	mod_delayed_work(system_wq, &panel->post_unprepare_work, delay);
 	DSI_DEBUG("[%s] deferred post-unprepare in %lu ms\n",
