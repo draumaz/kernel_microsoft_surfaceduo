@@ -220,6 +220,7 @@ struct spi_hid {
 	u32 input_transfer_pending;
 	u32 input_stage;
 	bool input_in_flight;
+	bool descriptor_pending;
 
 	u16 hid_desc_addr;
 	u8 power_state;

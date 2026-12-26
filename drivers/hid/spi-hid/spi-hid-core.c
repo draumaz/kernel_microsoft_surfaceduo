@@ -472,6 +472,9 @@ static void spi_hid_error_work(struct work_struct *work)
 	struct device *dev = &shid->spi->dev;
 	int ret;
 
+	/* A failed hid_add_device() must unwind before we detach its HID. */
+	flush_work(&shid->create_device_work);
+	flush_work(&shid->refresh_device_work);
 	ret = spi_hid_error_handler(shid);
 	if (ret)
 		dev_err(dev, "%s: error handler failed\n", __func__);
@@ -530,10 +533,13 @@ static void spi_hid_reset_work(struct work_struct *work)
 	memset(&buf->body, 0x00, SPI_HID_OUTPUT_BODY_LEN);
 	spi_hid_output_header(buf->header, shid->hid_desc_addr,
 			round_up(sizeof(buf->body), 4));
+	/* One reset handshake may dispatch exactly one descriptor worker. */
+	WRITE_ONCE(shid->descriptor_pending, true);
 	ret = spi_hid_output(shid, buf, SPI_HID_OUTPUT_HEADER_LEN +
 			SPI_HID_OUTPUT_BODY_LEN);
 	mutex_unlock(&shid->lock);
 	if (ret) {
+		WRITE_ONCE(shid->descriptor_pending, false);
 		dev_err(dev, "failed to send device descriptor request\n");
 		schedule_work(&shid->error_work);
 		return;
@@ -686,10 +692,13 @@ static int spi_hid_sync_request(struct spi_hid *shid, u16 output_register,
 		return ret;
 	}
 
-	mutex_unlock(&shid->lock);
+	/*
+	 * A second caller must not reinitialize output_done or replace the
+	 * shared response before the first caller consumes it. The async
+	 * input callback completes under input_lock, never this mutex.
+	 */
 	ret = wait_for_completion_interruptible_timeout(&shid->output_done,
 			msecs_to_jiffies(1000));
-	mutex_lock(&shid->lock);
 	if (ret < 0)
 		return ret;
 	if (ret == 0) {
@@ -766,13 +775,21 @@ static int spi_hid_process_input_report(struct spi_hid *shid,
 		ret = spi_hid_input_report_handler(shid, buf);
 		break;
 	case SPI_HID_REPORT_TYPE_RESET_RESP:
+		WRITE_ONCE(shid->descriptor_pending, false);
+		if (READ_ONCE(shid->ready))
+			dev_warn_ratelimited(dev, "RESET_RESP state=%u rpm_suspended=%u opening=%u\n",
+					     READ_ONCE(shid->power_state),
+					     READ_ONCE(shid->rpm_suspended),
+					     READ_ONCE(shid->opening));
 		schedule_work(&shid->reset_work);
 		ret = 0;
 		break;
 	case SPI_HID_REPORT_TYPE_DEVICE_DESC:
 		dev_dbg(dev, "Received device descriptor\n");
-		/* Reset attempts at every device descriptor fetch */
-		shid->attempts = 0;
+		if (!xchg(&shid->descriptor_pending, false)) {
+			dev_warn_ratelimited(dev, "Ignoring unsolicited device descriptor\n");
+			return 0;
+		}
 		raw = (struct spi_hid_device_desc_raw *) buf->content;
 		spi_hid_parse_dev_desc(raw, &shid->desc);
 		dev_info_once(dev,
@@ -932,8 +949,11 @@ static int spi_hid_create_device(struct spi_hid *shid)
 		* out. Let's disconnect and destroy the hid_device structure.
 		*/
 		hid = spi_hid_disconnect_hid(shid);
-		if (hid)
+		if (hid) {
+			/* Registration never dropped the parent's existing hold. */
+			pm_runtime_put_noidle(dev);
 			hid_destroy_device(hid);
+		}
 		return ret;
 	}
 
@@ -1039,6 +1059,8 @@ static void spi_hid_refresh_device_work(struct work_struct *work)
 
 	mutex_lock(&shid->lock);
 	ret = spi_hid_report_descriptor_request(shid);
+	if (ret >= 0)
+		new_crc32 = crc32_le(0, shid->response.content, ret);
 	mutex_unlock(&shid->lock);
 	if (ret < 0) {
 		dev_err(dev, "Refresh: failed report descriptor request, error %d", ret);
@@ -1046,9 +1068,9 @@ static void spi_hid_refresh_device_work(struct work_struct *work)
 		return;
 	}
 
-	new_crc32 = crc32_le(0, (unsigned char const *) shid->response.content, (size_t)ret);
 	if (shid->opening ||
 	    (shid->d3_resuming && new_crc32 == shid->report_descriptor_crc32)) {
+		shid->attempts = 0;
 		shid->report_descriptor_crc32 = new_crc32;
 		shid->d3_resuming = false;
 		shid->ready = true;
@@ -1082,6 +1104,7 @@ static void spi_hid_refresh_device_work(struct work_struct *work)
 	mutex_lock(&shid->power_lock);
 	shid->refresh_in_progress = false;
 	if (!ret && shid->power_state == SPI_HID_POWER_MODE_ACTIVE) {
+		shid->attempts = 0;
 		shid->ready = true;
 		sysfs_notify(&dev->kobj, NULL, "ready");
 		wake_up_all(&shid->ready_wait);
@@ -1453,6 +1476,10 @@ static int spi_hid_ll_open(struct hid_device *hid)
 	int ret;
 
 	mutex_lock(&shid->power_lock);
+	if (shid->hid != hid) {
+		mutex_unlock(&shid->power_lock);
+		return -ENODEV;
+	}
 	prev_state = shid->power_state;
 	shid->hid_opened = true;
 
@@ -1551,10 +1578,10 @@ static void spi_hid_ll_close(struct hid_device *hid)
 	u8 prev_state;
 	int ret;
 
-	if (shid->refresh_in_progress)
-		return;
-
 	mutex_lock(&shid->power_lock);
+	/* A late close of the detached hidraw must not power off its replacement. */
+	if (shid->hid != hid || shid->refresh_in_progress)
+		goto out;
 	shid->hid_opened = false;
 	prev_state = shid->power_state;
 	if (prev_state == SPI_HID_POWER_MODE_OFF)
@@ -1664,13 +1691,12 @@ static int spi_hid_ll_raw_request(struct hid_device *hid,
 				   msecs_to_jiffies(600));
 	}
 
-	if (!shid->ready) {
-		dev_err(&shid->spi->dev, "%s called in unready state\n", __func__);
+	mutex_lock(&shid->lock);
+	if (!shid->ready || shid->hid != hid) {
+		mutex_unlock(&shid->lock);
 		pm_runtime_put_sync(&hid->dev);
 		return -ENODEV;
 	}
-
-	mutex_lock(&shid->lock);
 
 	switch (reqtype) {
 	case HID_REQ_SET_REPORT:
@@ -1738,7 +1764,7 @@ static int spi_hid_ll_output_report(struct hid_device *hid,
 	}
 
 	mutex_lock(&shid->lock);
-	if (!shid->ready) {
+	if (!shid->ready || shid->hid != hid) {
 		dev_err(dev, "%s called in unready state\n", __func__);
 		ret = -ENODEV;
 		goto out;
