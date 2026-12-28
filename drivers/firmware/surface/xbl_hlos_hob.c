@@ -16,6 +16,35 @@
 
 struct XBL_HLOS_HOB __iomem *XblHlosHob = NULL;
 
+/* The bootloader field is fixed width and need not contain a NUL. */
+int surface_get_touch_fw_version(char *version, size_t size)
+{
+	char text[sizeof(XblHlosHob->TouchFWVersion) + 1];
+	char *trimmed;
+	size_t i;
+	int rc;
+
+	rc = xbl_hlos_hob_init();
+	if (rc)
+		return rc;
+
+	for (i = 0; i < sizeof(XblHlosHob->TouchFWVersion); i++) {
+		u8 c = readb_relaxed(&XblHlosHob->TouchFWVersion[i]);
+
+		if (!c || c == '\r' || c == '\n')
+			break;
+		if (c < ' ' || c > '~')
+			return -EINVAL;
+		text[i] = c;
+	}
+	text[i] = '\0';
+	trimmed = strim(text);
+	if (!*trimmed)
+		return -ENODATA;
+
+	return strscpy(version, trimmed, size);
+}
+
 uint16_t get_sproduct_id(void)
 {
     int      rc = 0;

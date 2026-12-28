@@ -88,6 +88,7 @@ int xbl_hlos_hob_init(void);
 int xbl_hlos_hob_deinit(void);
 int telemetry_init(void);
 int get_act_mode(void);
+int surface_get_touch_fw_version(char *version, size_t size);
 int get_pmic_reset_reason(void);
 bool get_rafla_mode(void);
 uint8_t get_display_rdid_tdm_version(void);

@@ -33,10 +33,21 @@ bool m_sysfs_published = 0;
 int m_act_mode = 0;
 bool m_rafla_mode = 0;
 
+/* Duo 1 deviceinit reads this attribute once at late-init. */
+static char touch_fw_version[MAX_VERSION_LEN + 1];
+
+static ssize_t version_status_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%s\n", touch_fw_version);
+}
+static DEVICE_ATTR_RO(version_status);
+
 static struct attribute *operating_attributes[] = {
     ATTR_LIST(mcfg_status),
     ATTR_LIST(act_status),
     ATTR_LIST(rafla_status),
+    &dev_attr_version_status.attr,
     NULL,       /* terminator */
 };
 
@@ -79,6 +90,13 @@ int mcfg_check_init(struct kobject* kobj)
     m_mcfg_mode = get_manuf_mode();
     m_act_mode = get_act_mode();
     m_rafla_mode = get_rafla_mode();
+
+    rc = surface_get_touch_fw_version(touch_fw_version, sizeof(touch_fw_version));
+    if (rc < 0) {
+        /* Match the original Duo ABI when the bootloader has no version. */
+        strscpy(touch_fw_version, "0", sizeof(touch_fw_version));
+        pr_info("surface: touch firmware version unavailable (%d)\n", rc);
+    }
 
     // Print to dmesg
     // TODO: Remove when telemetry supports reading this
