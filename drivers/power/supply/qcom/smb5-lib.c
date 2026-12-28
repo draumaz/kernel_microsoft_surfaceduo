@@ -6270,8 +6270,9 @@ int smblib_set_prop_pd_current_max(struct smb_charger *chg,
 
 #ifdef CONFIG_MACH_XIAOMI_SM8150
 #define FLOAT_CHARGER_UA		1000000
-#define SUSPEND_CURRENT_UA		2000
 #endif
+#define SUSPEND_CURRENT_UA		2000
+
 static int smblib_handle_usb_current(struct smb_charger *chg,
 					int usb_current)
 {
@@ -6406,11 +6407,16 @@ int smblib_set_prop_sdp_current_max(struct smb_charger *chg,
 
 		/* handle the request only when USB is present */
 #ifdef CONFIG_MACH_XIAOMI_SM8150
-		if (pval.intval && (val != 0))//check: val->intval
+		if (pval.intval && val != 0) {
 #else
-		if (pval.intval)
+		if (pval.intval) {
 #endif
+			if (IS_ENABLED(CONFIG_SURFACE_FIRMWARE))
+				mutex_lock(&chg->ps_change_lock);
 			rc = smblib_handle_usb_current(chg, val);
+			if (IS_ENABLED(CONFIG_SURFACE_FIRMWARE))
+				mutex_unlock(&chg->ps_change_lock);
+		}
 	} else if (chg->system_suspend_supported) {
 		if (val <= USBIN_25MA)
 			rc = vote(chg->usb_icl_votable,
@@ -8697,6 +8703,45 @@ static void determine_thermal_current(struct smb_charger *chg)
 }
 #endif
 
+/*
+ * On Duo a PC disconnect can leave the gadget's 2 mA bus suspend vote
+ * behind. Rp alone is also seen on data ports. Wait for APSD to confirm
+ * a dedicated charger and for its normal Type-C limit to be in place.
+ * Only retire the obsolete USB vote. Other limits still participate in
+ * the minimum and the charger driver still owns input suspend.
+ * ps_change_lock serializes the check and removal with USB PSY writes.
+ */
+static void smblib_duo_clear_usb_suspend(struct smb_charger *chg)
+{
+	union power_supply_propval present;
+	int mode, rc;
+
+	if (chg->connector_type != QTI_POWER_SUPPLY_CONNECTOR_TYPEC ||
+	    chg->real_charger_type != POWER_SUPPLY_TYPE_USB_DCP ||
+	    chg->pd_active || chg->pd_hard_reset ||
+	    chg->pr_swap_in_progress || chg->otg_present ||
+	    chg->typec_mode == QTI_POWER_SUPPLY_TYPEC_SINK_AUDIO_ADAPTER)
+		return;
+
+	mode = smblib_get_prop_typec_mode(chg);
+	if (!typec_rp_med_high(chg, mode) ||
+	    get_client_vote(chg->usb_icl_votable, SW_ICL_MAX_VOTER) !=
+			get_rp_based_dcp_current(chg, mode))
+		return;
+
+	rc = smblib_get_prop_usb_present(chg, &present);
+	if (rc < 0 || !present.intval ||
+	    get_client_vote(chg->usb_icl_votable, USB_PSY_VOTER) !=
+			SUSPEND_CURRENT_UA)
+		return;
+
+	rc = vote(chg->usb_icl_votable, USB_PSY_VOTER, false, 0);
+	if (rc < 0)
+		smblib_err(chg, "Failed to clear old USB suspend vote: %d\n", rc);
+	else
+		pr_info_ratelimited("charger: cleared USB suspend vote on dedicated Type-C charger\n");
+}
+
 static void smblib_handle_apsd_done(struct smb_charger *chg, bool rising)
 {
 	const struct apsd_result *apsd_result;
@@ -8722,6 +8767,11 @@ static void smblib_handle_apsd_done(struct smb_charger *chg, bool rising)
 		break;
 	case OCP_CHARGER_BIT:
 	case DCP_CHARGER_BIT:
+		if (IS_ENABLED(CONFIG_SURFACE_FIRMWARE)) {
+			mutex_lock(&chg->ps_change_lock);
+			smblib_duo_clear_usb_suspend(chg);
+			mutex_unlock(&chg->ps_change_lock);
+		}
 #ifdef CONFIG_MACH_XIAOMI_SM8150
 		if (chg->typec_mode == QTI_POWER_SUPPLY_TYPEC_SINK_AUDIO_ADAPTER){
 			chg->real_charger_type = QTI_POWER_SUPPLY_TYPE_USB_FLOAT;
@@ -11800,6 +11850,7 @@ int smblib_init(struct smb_charger *chg)
 	struct iio_channel **iio_list;
 
 	mutex_init(&chg->smb_lock);
+	mutex_init(&chg->ps_change_lock);
 	mutex_init(&chg->irq_status_lock);
 	mutex_init(&chg->dcin_aicl_lock);
 	mutex_init(&chg->dpdm_lock);
