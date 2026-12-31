@@ -64,6 +64,9 @@ enum {
 };
 
 /* Indicates USB Type-C CC connection status */
+struct power_supply;
+int smb5_duo_sink_cc(struct power_supply *psy, int *mode);
+
 enum power_supply_typec_mode {
 	QTI_POWER_SUPPLY_TYPEC_NONE,
 

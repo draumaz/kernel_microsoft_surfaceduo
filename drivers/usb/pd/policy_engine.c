@@ -577,6 +577,22 @@ static void handle_state_prs_snk_src_source_on(struct usbpd *pd,
 
 static const struct usbpd_state_handler state_handlers[];
 
+/* Use this bridge only for the original Duo's legacy charger binding. */
+static bool duo_missing_mode(struct usbpd *pd)
+{
+	return IS_ENABLED(CONFIG_SURFACE_FIRMWARE) && IS_BUILTIN(CONFIG_QPNP_SMB5) &&
+		!pd->iio_channels[POWER_SUPPLY_PROP_TYPEC_MODE] && pd->usb_psy &&
+		of_property_read_bool(pd->usb_psy->of_node, "ms,batt-heartbeat-timer");
+}
+
+static int duo_attached_cc(struct usbpd *pd)
+{
+	int mode;
+	int cc = smb5_duo_sink_cc(pd->usb_psy, &mode);
+
+	return cc && mode == pd->typec_mode ? cc : 0;
+}
+
 int usbpd_get_psy_iio_property(struct usbpd *pd,
 		enum iio_psy_property prop, union power_supply_propval *val)
 {
@@ -589,7 +605,20 @@ int usbpd_get_psy_iio_property(struct usbpd *pd,
 		case POWER_SUPPLY_PROP_CONNECTOR_TYPE:
 			val->intval = QTI_POWER_SUPPLY_CONNECTOR_TYPEC;
 			break;
+		case POWER_SUPPLY_PROP_TYPEC_CC_ORIENTATION:
+			val->intval = duo_missing_mode(pd) && pd->current_pr == PR_SRC ?
+				duo_attached_cc(pd) : 0;
+			break;
 		case POWER_SUPPLY_PROP_TYPEC_MODE:
+			if (duo_missing_mode(pd)) {
+				if (smb5_duo_sink_cc(pd->usb_psy, &val->intval))
+					break;
+				/* Never mistake our own VBUS for an incoming supply. */
+				if (pd->current_pr == PR_SRC || pd->vbus_enabled) {
+					val->intval = QTI_POWER_SUPPLY_TYPEC_NONE;
+					break;
+				}
+			}
 			if (pd->usb_psy && !power_supply_get_property(pd->usb_psy,
 					POWER_SUPPLY_PROP_PRESENT, &pval) && pval.intval)
 				val->intval = QTI_POWER_SUPPLY_TYPEC_SOURCE_DEFAULT;
@@ -2279,6 +2308,18 @@ static int enable_vbus(struct usbpd *pd)
 	if (count < 99)
 		msleep(100);	/* need to wait an additional tCCDebounce */
 
+	/* An accessory may have detached during the VSafe0V wait. */
+	if (duo_missing_mode(pd)) {
+		union power_supply_propval present = { 0 };
+
+		if (ret || val.intval < 0 || val.intval > 800000 ||
+		    power_supply_get_property(pd->usb_psy,
+					      POWER_SUPPLY_PROP_PRESENT, &present) ||
+		    present.intval || pd->in_pr_swap ||
+		    !duo_attached_cc(pd))
+			return -ENODEV;
+	}
+
 	if (!pd->vbus) {
 		pd->vbus = devm_regulator_get(pd->dev.parent, "vbus");
 		if (IS_ERR(pd->vbus)) {
@@ -2287,6 +2328,8 @@ static int enable_vbus(struct usbpd *pd)
 		}
 	}
 	ret = regulator_enable(pd->vbus);
+	if (duo_missing_mode(pd) && ret)
+		return ret;
 	if (ret)
 		usbpd_err(&pd->dev, "Unable to enable vbus (%d)\n", ret);
 	else
@@ -2305,6 +2348,8 @@ static int enable_vbus(struct usbpd *pd)
 		usleep_range(10000, 12000); /* Delay between two reads */
 	}
 
+	if (duo_missing_mode(pd) && !ret && val.intval < 4750000)
+		return -EIO;
 	if (ret)
 		msleep(100); /* Delay to wait for VBUS ramp up if read fails */
 
@@ -2345,6 +2390,10 @@ static void handle_state_unknown(struct usbpd *pd, struct rx_msg *rx_msg)
 	if (pd->current_pr == PR_SINK) {
 		usbpd_set_state(pd, PE_SNK_STARTUP);
 	} else if (pd->current_pr == PR_SRC) {
+		if (duo_missing_mode(pd) && !duo_attached_cc(pd)) {
+			pd->current_pr = PR_NONE;
+			return;
+		}
 		if (!pd->vconn_enabled && pd->typec_mode ==
 				QTI_POWER_SUPPLY_TYPEC_SINK_POWERED_CABLE) {
 			if (!pd->vconn) {
@@ -2352,16 +2401,31 @@ static void handle_state_unknown(struct usbpd *pd, struct rx_msg *rx_msg)
 					pd->dev.parent, "vconn");
 				if (IS_ERR(pd->vconn)) {
 					usbpd_err(&pd->dev, "Unable to get vconn\n");
+					pd->vconn = NULL;
+					pd->current_pr = PR_NONE;
 					return;
 				}
 			}
 			ret = regulator_enable(pd->vconn);
+			if (duo_missing_mode(pd) && ret) {
+				pd->current_pr = PR_NONE;
+				return;
+			}
 			if (ret)
 				usbpd_err(&pd->dev, "Unable to enable vconn\n");
 			else
 				pd->vconn_enabled = true;
 		}
-		enable_vbus(pd);
+		ret = enable_vbus(pd);
+		if (duo_missing_mode(pd) &&
+		    (ret || !pd->vbus_enabled || !duo_attached_cc(pd))) {
+			if (pd->vconn_enabled && !regulator_disable(pd->vconn))
+				pd->vconn_enabled = false;
+			if (pd->vbus_enabled && !regulator_disable(pd->vbus))
+				pd->vbus_enabled = false;
+			pd->current_pr = PR_NONE;
+			return;
+		}
 
 		usbpd_set_state(pd, PE_SRC_STARTUP);
 	}
@@ -5546,6 +5610,7 @@ struct usbpd *usbpd_create(struct device *parent,
 						usbpd_iio_channel_map[i], ret);
 		}
 	}
+
 
 	/*
 	 * associate extcon with the parent dev as it could have a DT

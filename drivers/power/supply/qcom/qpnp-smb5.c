@@ -1375,6 +1375,47 @@ static const struct power_supply_desc usb_psy_desc = {
 	.property_is_writeable = smb5_usb_prop_is_writeable,
 };
 
+#if defined(CONFIG_SURFACE_FIRMWARE) && defined(CONFIG_QPNP_SMB5)
+/* Stock Duo firmware has no PD PHY IIO consumer links. Only report an
+ * Rd/open or Rd/Ra accessory after the SMB5 attach and moisture checks.
+ * A fresh read matters here: the cached role can survive a detach IRQ.
+ */
+int smb5_duo_sink_cc(struct power_supply *psy, int *mode)
+{
+	struct smb_charger *chg;
+	struct smb5 *chip;
+	u8 state, misc, src;
+
+	if (!psy || psy->desc != &usb_psy_desc)
+		return 0;
+	chip = power_supply_get_drvdata(psy);
+	chg = &chip->chg;
+	if (READ_ONCE(chg->sink_src_mode) != SRC_MODE ||
+	    READ_ONCE(chg->pr_swap_in_progress) || READ_ONCE(chg->moisture_present) ||
+	    READ_ONCE(chg->lpd_stage) == LPD_STAGE_COMMIT)
+		return 0;
+
+	if (smblib_read(chg, TYPE_C_STATE_MACHINE_STATUS_REG, &state) ||
+	    !(state & TYPEC_ATTACH_DETACH_STATE_BIT) ||
+	    smblib_read(chg, TYPE_C_SRC_STATUS_REG, &src) ||
+	    ((src & DETECTED_SNK_TYPE_MASK) != SRC_RD_OPEN_BIT &&
+	     (src & DETECTED_SNK_TYPE_MASK) != SRC_RD_RA_VCONN_BIT) ||
+	    smblib_read(chg, TYPE_C_MISC_STATUS_REG, &misc) ||
+	    !(misc & SNK_SRC_MODE_BIT) || !(misc & CC_ATTACHED_BIT) ||
+	    /* Match smblib_lpd_ra_open_work's attached-state distinction.
+	     * Require finished CC debounce even when the water bit is clear.
+	     * smblib_src_lpd() must already have accepted this attachment.
+	     */
+	    !(misc & TYPEC_TCCDEBOUNCE_DONE_STATUS_BIT) ||
+	    (misc & TYPEC_VBUS_ERROR_STATUS_BIT))
+		return 0;
+
+	*mode = (src & SRC_RD_RA_VCONN_BIT) ?
+		QTI_POWER_SUPPLY_TYPEC_SINK_POWERED_CABLE : QTI_POWER_SUPPLY_TYPEC_SINK;
+	return 1 + !!(misc & CC_ORIENTATION_BIT);
+}
+#endif
+
 static int smb5_init_usb_psy(struct smb5 *chip)
 {
 	struct power_supply_config usb_cfg = {};
